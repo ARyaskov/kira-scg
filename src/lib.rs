@@ -1,0 +1,14 @@
+pub mod cli;
+pub mod error;
+pub mod export;
+pub mod filter;
+pub mod hvg;
+pub mod normalize;
+pub mod pca;
+pub mod pipeline;
+pub mod qc;
+pub mod simd;
+pub mod sparse;
+pub mod types;
+
+pub use error::{Error, Result};
