@@ -1,6 +1,3 @@
-#[cfg(not(target_os = "windows"))]
-pub mod blas;
-#[cfg(not(target_os = "windows"))]
 pub mod randomized;
 
 #[derive(Debug, Clone, Copy)]
@@ -11,7 +8,9 @@ pub struct PCAConfig {
 }
 
 pub struct PCAResult {
+    /// Row-major `[n_components × n_hvg]`.
     pub components: Vec<f32>,
+    /// Row-major `[n_cells × n_components]`.
     pub scores: Vec<f32>,
     pub explained_variance: Vec<f32>,
 }
@@ -22,15 +21,5 @@ pub fn run_pca(
     config: PCAConfig,
     threads_enabled: bool,
 ) -> crate::error::Result<PCAResult> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        randomized::run_randomized_pca(dataset, hvg, config, threads_enabled)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = (dataset, hvg, config, threads_enabled);
-        Err(crate::error::Error::invalid(
-            "PCA is not supported on Windows in this build",
-        ))
-    }
+    randomized::run_randomized_pca(dataset, hvg, config, threads_enabled)
 }

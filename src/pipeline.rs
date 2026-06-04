@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use kira_scio::{Reader, discover as discover_mtx_dataset};
@@ -13,8 +14,7 @@ use crate::normalize::{NormalizeConfig, log_normalize_csc};
 use crate::pca::{PCAConfig, PCAResult, run_pca};
 use crate::qc::{CellQC, GeneQC, compute_cell_qc, compute_gene_qc};
 use crate::simd;
-use crate::sparse::SparseCSC;
-use crate::types::Dataset;
+use crate::types::{Cell, Dataset, Gene, is_mitochondrial};
 
 pub struct DatasetAndSummary {
     pub dataset: Dataset,
@@ -135,35 +135,41 @@ pub struct ExportSummary {
     pub path: String,
 }
 
-fn stats_enabled() -> bool {
-    matches!(std::env::var("KIRA_STATS").as_deref(), Ok("1"))
+pub fn stats_enabled() -> bool {
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    *CACHE.get_or_init(|| matches!(std::env::var("KIRA_STATS").as_deref(), Ok("1")))
 }
 
-fn log_step(label: &str, start: Instant, extra: &str) {
-    if stats_enabled() {
-        let ms = start.elapsed().as_millis();
-        if extra.is_empty() {
-            println!("[kira-scg] {label} {ms}ms");
-        } else {
-            println!("[kira-scg] {label} {ms}ms {extra}");
-        }
+pub fn log_step(label: &str, start: Instant, extra: &str) {
+    if !stats_enabled() {
+        return;
+    }
+    let ms = start.elapsed().as_millis();
+    if extra.is_empty() {
+        println!("[kira-scg] {label} {ms}ms");
+    } else {
+        println!("[kira-scg] {label} {ms}ms {extra}");
     }
 }
 
 pub fn load_10x_dir(input_dir: &Path) -> Result<DatasetAndSummary> {
-    let paths = discover_mtx_dataset(input_dir)
-        .map_err(|e| Error::invalid(format!("kira-scio discover error: {e}")))?;
+    let paths = discover_mtx_dataset(input_dir).map_err(|e| Error::scio(input_dir, e))?;
 
-    let features_path = paths.features.or(paths.genes).ok_or_else(|| {
-        Error::invalid("missing required file: features.tsv(.gz) or genes.tsv(.gz)")
-    })?;
+    let features_path = paths
+        .features
+        .clone()
+        .or(paths.genes.clone())
+        .ok_or_else(|| {
+            Error::invalid("missing required file: features.tsv(.gz) or genes.tsv(.gz)")
+        })?;
     let barcodes_path = paths
         .barcodes
+        .clone()
         .ok_or_else(|| Error::invalid("missing required file: barcodes.tsv(.gz)"))?;
 
     let canonical = Reader::new(input_dir)
         .read_all()
-        .map_err(|e| Error::invalid(format!("kira-scio read error: {e}")))?;
+        .map_err(|e| Error::scio(input_dir, e))?;
     let kira_scio::CanonicalData { metadata, matrix } = canonical;
 
     let n_rows = matrix.n_genes;
@@ -181,76 +187,45 @@ pub fn load_10x_dir(input_dir: &Path) -> Result<DatasetAndSummary> {
         ));
     }
 
-    let genes = metadata
+    let genes: Vec<Gene> = metadata
         .gene_ids
         .iter()
         .zip(metadata.gene_symbols.iter())
-        .map(|(id, name)| {
-            let is_mito = id.starts_with("MT-") || name.starts_with("MT-");
-            crate::types::Gene {
-                id: id.clone(),
-                name: name.clone(),
-                kind: None,
-                is_mito,
-            }
+        .map(|(id, symbol)| Gene {
+            id: Arc::<str>::from(id.as_str()),
+            name: Arc::<str>::from(symbol.as_str()),
+            kind: None,
+            is_mito: is_mitochondrial(id, symbol),
         })
-        .collect::<Vec<_>>();
-    let cells = metadata
+        .collect();
+    let cells: Vec<Cell> = metadata
         .barcodes
-        .into_iter()
-        .map(|id| crate::types::Cell { id })
-        .collect::<Vec<_>>();
-
-    if n_rows != genes.len() {
-        return Err(Error::invalid(format!(
-            "features count ({}) does not match matrix rows ({})",
-            genes.len(),
-            n_rows
-        )));
-    }
-    if n_cols != cells.len() {
-        return Err(Error::invalid(format!(
-            "barcodes count ({}) does not match matrix cols ({})",
-            cells.len(),
-            n_cols
-        )));
-    }
-
-    let col_ptr = matrix
-        .col_ptr
-        .into_iter()
-        .map(|v| u32::try_from(v).map_err(|_| Error::invalid("col_ptr entry exceeds u32::MAX")))
-        .collect::<Result<Vec<_>>>()?;
-    let row_idx = matrix
-        .row_idx
-        .into_iter()
-        .map(|v| u32::try_from(v).map_err(|_| Error::invalid("row_idx entry exceeds u32::MAX")))
-        .collect::<Result<Vec<_>>>()?;
-    let matrix = SparseCSC {
-        n_rows,
-        n_cols,
-        col_ptr,
-        row_idx,
-        values: matrix.values,
-    };
-    matrix.validate()?;
+        .iter()
+        .map(|id| Cell {
+            id: Arc::<str>::from(id.as_str()),
+        })
+        .collect();
 
     let dataset = Dataset {
         matrix,
         genes,
         cells,
     };
+    dataset
+        .matrix
+        .validate()
+        .map_err(|e| Error::invalid(format!("kira-scio matrix invalid: {e}")))?;
 
     let summary = Summary {
-        input_dir: input_dir.to_string_lossy().to_string(),
+        input_dir: input_dir.to_string_lossy().into_owned(),
         files: SummaryFiles {
-            matrix: paths.matrix.to_string_lossy().to_string(),
-            features: features_path.to_string_lossy().to_string(),
-            barcodes: barcodes_path.to_string_lossy().to_string(),
+            matrix: paths.matrix.to_string_lossy().into_owned(),
+            features: features_path.to_string_lossy().into_owned(),
+            barcodes: barcodes_path.to_string_lossy().into_owned(),
         },
-        n_genes: dataset.genes.len(),
-        n_cells: dataset.cells.len(),
-        nnz: dataset.matrix.nnz(),
+        n_genes: dataset.n_genes(),
+        n_cells: dataset.n_cells(),
+        nnz: dataset.nnz(),
         matrix_market: MatrixMarketSummary {
             reported_rows: n_rows,
             reported_cols: n_cols,
@@ -263,17 +238,33 @@ pub fn load_10x_dir(input_dir: &Path) -> Result<DatasetAndSummary> {
     Ok(DatasetAndSummary { dataset, summary })
 }
 
-pub fn run_qc_and_filter(
-    input_dir: &Path,
-    cfg: FilterConfig,
-    normalize: Option<NormalizeConfig>,
-    hvg_mode: Option<HVGMode>,
-    hvg_top: usize,
-    hvg_bins: usize,
-    pca: Option<PCAConfig>,
-    threads_enabled: bool,
-) -> Result<QcResult> {
+/// One-shot description of a `qc` pipeline invocation.
+#[derive(Debug, Clone)]
+pub struct QcRequest<'a> {
+    pub input_dir: &'a Path,
+    pub filter: FilterConfig,
+    pub normalize: Option<NormalizeConfig>,
+    pub hvg_mode: Option<HVGMode>,
+    pub hvg_top: usize,
+    pub hvg_bins: usize,
+    pub pca: Option<PCAConfig>,
+    pub threads_enabled: bool,
+}
+
+pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
+    let QcRequest {
+        input_dir,
+        filter: cfg,
+        normalize,
+        hvg_mode,
+        hvg_top,
+        hvg_bins,
+        pca,
+        threads_enabled,
+    } = req;
+
     let overall = Instant::now();
+
     let t_load = Instant::now();
     let loaded = load_10x_dir(input_dir)?;
     log_step(
@@ -281,15 +272,15 @@ pub fn run_qc_and_filter(
         t_load,
         &format!(
             "n_cells={} n_genes={} nnz={}",
-            loaded.dataset.cells.len(),
-            loaded.dataset.genes.len(),
-            loaded.dataset.matrix.nnz()
+            loaded.dataset.n_cells(),
+            loaded.dataset.n_genes(),
+            loaded.dataset.nnz()
         ),
     );
     let before = QcCounts {
-        n_cells: loaded.dataset.cells.len(),
-        n_genes: loaded.dataset.genes.len(),
-        nnz: loaded.dataset.matrix.nnz(),
+        n_cells: loaded.dataset.n_cells(),
+        n_genes: loaded.dataset.n_genes(),
+        nnz: loaded.dataset.nnz(),
     };
 
     let t_qc = Instant::now();
@@ -300,12 +291,10 @@ pub fn run_qc_and_filter(
     let t_filter = Instant::now();
     let keep_cell = build_cell_mask(&pre_cell_qc, &cfg);
     let keep_gene = build_gene_mask(&pre_gene_qc, &cfg);
-
     let (cell_map, new_n_cells) = build_index_map(&keep_cell);
     let (gene_map, new_n_genes) = build_index_map(&keep_gene);
-
     let mut dataset = filter_dataset(
-        &loaded.dataset,
+        loaded.dataset,
         &keep_gene,
         &keep_cell,
         &gene_map,
@@ -318,9 +307,9 @@ pub fn run_qc_and_filter(
         t_filter,
         &format!(
             "n_cells={} n_genes={} nnz={}",
-            dataset.cells.len(),
-            dataset.genes.len(),
-            dataset.matrix.nnz()
+            dataset.n_cells(),
+            dataset.n_genes(),
+            dataset.nnz()
         ),
     );
 
@@ -354,7 +343,7 @@ pub fn run_qc_and_filter(
         log_step(
             "hvg",
             t_hvg,
-            &format!("selected={} top_n={}", n_selected, hvg_top),
+            &format!("selected={n_selected} top_n={hvg_top}"),
         );
         hvg_summary = Some(HvgSummary {
             mode: match mode {
@@ -392,11 +381,10 @@ pub fn run_qc_and_filter(
     }
 
     let after = QcCounts {
-        n_cells: dataset.cells.len(),
-        n_genes: dataset.genes.len(),
-        nnz: dataset.matrix.nnz(),
+        n_cells: dataset.n_cells(),
+        n_genes: dataset.n_genes(),
+        nnz: dataset.nnz(),
     };
-
     let removed = QcRemoved {
         cells: before.n_cells.saturating_sub(after.n_cells),
         genes: before.n_genes.saturating_sub(after.n_genes),
@@ -404,7 +392,7 @@ pub fn run_qc_and_filter(
 
     let summary = QcSummary {
         stage: "qc".to_string(),
-        input_dir: input_dir.to_string_lossy().to_string(),
+        input_dir: input_dir.to_string_lossy().into_owned(),
         thresholds: QcThresholds {
             min_genes_per_cell: cfg.min_genes_per_cell,
             max_pct_mt: cfg.max_pct_mt,

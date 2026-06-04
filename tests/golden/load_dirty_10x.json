@@ -1,0 +1,18 @@
+{
+  "input_dir": "<INPUT_DIR>",
+  "files": {
+    "matrix": "matrix.mtx",
+    "features": "genes.tsv",
+    "barcodes": "barcodes.tsv"
+  },
+  "n_genes": 3,
+  "n_cells": 4,
+  "nnz": 6,
+  "matrix_market": {
+    "reported_rows": 3,
+    "reported_cols": 4,
+    "reported_nnz": 6
+  },
+  "duplicates_handling": "none",
+  "col_sorted": false
+}

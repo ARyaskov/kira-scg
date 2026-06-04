@@ -1,5 +1,6 @@
+use kira_scio::SoaCscMatrix;
+
 use crate::error::{Error, Result};
-use crate::sparse::SparseCSC;
 use crate::types::Gene;
 
 pub struct CellQC {
@@ -12,108 +13,116 @@ pub struct GeneQC {
     pub n_cells: Vec<u32>,
 }
 
-pub fn compute_cell_qc(matrix: &SparseCSC, genes: &[Gene]) -> Result<CellQC> {
-    if matrix.n_rows != genes.len() {
+/// Per-cell `n_counts`, expressed-gene count, and mitochondrial fraction.
+pub fn compute_cell_qc(matrix: &SoaCscMatrix, genes: &[Gene]) -> Result<CellQC> {
+    if matrix.n_genes != genes.len() {
         return Err(Error::invalid("gene metadata length mismatch"));
     }
-    let n_cols = matrix.n_cols;
+    let n_cells = matrix.n_cells;
     let mito_flags: Vec<bool> = genes.iter().map(|g| g.is_mito).collect();
+
+    let mut n_counts = vec![0f32; n_cells];
+    let mut n_genes = vec![0u32; n_cells];
+    let mut pct_mt = vec![0f32; n_cells];
+
+    let col_ptr = &matrix.col_ptr;
+    let row_idx = &matrix.row_idx;
+    let values = &matrix.values;
+    let mito_flags = mito_flags.as_slice();
+
+    let work = |c: usize, out_counts: &mut f32, out_n_genes: &mut u32, out_pct: &mut f32| {
+        let start = col_ptr[c];
+        let end = col_ptr[c + 1];
+        let mut sum = 0f32;
+        let mut mt_sum = 0f32;
+        for i in start..end {
+            let v = values[i];
+            sum += v;
+            let r = row_idx[i];
+            if mito_flags[r] {
+                mt_sum += v;
+            }
+        }
+        *out_counts = sum;
+        *out_n_genes = (end - start) as u32;
+        *out_pct = if sum > 0.0 { mt_sum / sum } else { 0.0 };
+    };
 
     #[cfg(feature = "threads")]
     {
         use rayon::prelude::*;
-        let col_ptr = &matrix.col_ptr;
-        let row_idx = &matrix.row_idx;
-        let values = &matrix.values;
-        let results: Vec<(f32, u32, f32)> = (0..n_cols)
-            .into_par_iter()
-            .map(|c| {
-                let start = col_ptr[c] as usize;
-                let end = col_ptr[c + 1] as usize;
-                let mut sum = 0f32;
-                let mut mt_sum = 0f32;
-                for i in start..end {
-                    let v = values[i];
-                    sum += v;
-                    let r = row_idx[i] as usize;
-                    if mito_flags[r] {
-                        mt_sum += v;
-                    }
-                }
-                let n_genes = (end - start) as u32;
-                let pct_mt = if sum > 0.0 { mt_sum / sum } else { 0.0 };
-                (sum, n_genes, pct_mt)
-            })
-            .collect();
-
-        let mut n_counts = vec![0f32; n_cols];
-        let mut n_genes = vec![0u32; n_cols];
-        let mut pct_mt = vec![0f32; n_cols];
-        for (i, (sum, genes, pct)) in results.into_iter().enumerate() {
-            n_counts[i] = sum;
-            n_genes[i] = genes;
-            pct_mt[i] = pct;
-        }
-
-        return Ok(CellQC {
-            n_counts,
-            n_genes,
-            pct_mt,
-        });
+        n_counts
+            .par_iter_mut()
+            .zip(n_genes.par_iter_mut())
+            .zip(pct_mt.par_iter_mut())
+            .enumerate()
+            .for_each(|(c, ((a, b), d))| work(c, a, b, d));
     }
-
     #[cfg(not(feature = "threads"))]
     {
-        let col_ptr = &matrix.col_ptr;
-        let row_idx = &matrix.row_idx;
-        let values = &matrix.values;
-        let mut n_counts = vec![0f32; n_cols];
-        let mut n_genes = vec![0u32; n_cols];
-        let mut pct_mt = vec![0f32; n_cols];
-
-        for c in 0..n_cols {
-            let start = col_ptr[c] as usize;
-            let end = col_ptr[c + 1] as usize;
-            let mut sum = 0f32;
-            let mut mt_sum = 0f32;
-            for i in start..end {
-                let v = values[i];
-                sum += v;
-                let r = row_idx[i] as usize;
-                if mito_flags[r] {
-                    mt_sum += v;
-                }
-            }
-            n_counts[c] = sum;
-            n_genes[c] = (end - start) as u32;
-            pct_mt[c] = if sum > 0.0 { mt_sum / sum } else { 0.0 };
+        for c in 0..n_cells {
+            work(c, &mut n_counts[c], &mut n_genes[c], &mut pct_mt[c]);
         }
-
-        Ok(CellQC {
-            n_counts,
-            n_genes,
-            pct_mt,
-        })
     }
+
+    Ok(CellQC {
+        n_counts,
+        n_genes,
+        pct_mt,
+    })
 }
 
-pub fn compute_gene_qc(matrix: &SparseCSC) -> Result<GeneQC> {
-    let n_rows = matrix.n_rows;
-    if n_rows > u32::MAX as usize {
-        return Err(Error::invalid("n_rows exceeds u32::MAX"));
+/// Per-gene count of cells with a non-zero entry.
+pub fn compute_gene_qc(matrix: &SoaCscMatrix) -> Result<GeneQC> {
+    let n_genes = matrix.n_genes;
+    if n_genes > u32::MAX as usize {
+        return Err(Error::invalid("n_genes exceeds u32::MAX"));
     }
-    let mut n_cells = vec![0u32; n_rows];
+    let n_cells = matrix.n_cells;
     let col_ptr = &matrix.col_ptr;
     let row_idx = &matrix.row_idx;
 
-    for c in 0..matrix.n_cols {
-        let start = col_ptr[c] as usize;
-        let end = col_ptr[c + 1] as usize;
-        for &r in &row_idx[start..end] {
-            let idx = r as usize;
-            n_cells[idx] = n_cells[idx].saturating_add(1);
-        }
-    }
+    #[cfg(feature = "threads")]
+    let n_cells_per_gene: Vec<u32> = {
+        use rayon::prelude::*;
+        (0..n_cells)
+            .into_par_iter()
+            .fold(
+                || vec![0u32; n_genes],
+                |mut hist, c| {
+                    let start = col_ptr[c];
+                    let end = col_ptr[c + 1];
+                    for &r in &row_idx[start..end] {
+                        hist[r] = hist[r].saturating_add(1);
+                    }
+                    hist
+                },
+            )
+            .reduce(
+                || vec![0u32; n_genes],
+                |mut a, b| {
+                    for (x, y) in a.iter_mut().zip(b.iter()) {
+                        *x = x.saturating_add(*y);
+                    }
+                    a
+                },
+            )
+    };
 
-    Ok(GeneQC { n_cells })
+    #[cfg(not(feature = "threads"))]
+    let n_cells_per_gene: Vec<u32> = {
+        let mut n_cells_per_gene = vec![0u32; n_genes];
+        for c in 0..n_cells {
+            let start = col_ptr[c];
+            let end = col_ptr[c + 1];
+            for &r in &row_idx[start..end] {
+                n_cells_per_gene[r] = n_cells_per_gene[r].saturating_add(1);
+            }
+        }
+        n_cells_per_gene
+    };
+
+    Ok(GeneQC {
+        n_cells: n_cells_per_gene,
+    })
 }

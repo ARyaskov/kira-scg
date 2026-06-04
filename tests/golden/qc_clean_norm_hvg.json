@@ -1,0 +1,34 @@
+{
+  "stage": "qc",
+  "input_dir": "<INPUT_DIR>",
+  "thresholds": {
+    "min_genes_per_cell": 1,
+    "max_pct_mt": 1,
+    "min_cells_per_gene": 1
+  },
+  "before": {
+    "n_cells": 4,
+    "n_genes": 4,
+    "nnz": 8
+  },
+  "after": {
+    "n_cells": 4,
+    "n_genes": 4,
+    "nnz": 8
+  },
+  "removed": {
+    "cells": 0,
+    "genes": 0
+  },
+  "normalization": {
+    "method": "log1p",
+    "scale_factor": 10000,
+    "dtype": "f32",
+    "simd": "<SIMD>"
+  },
+  "hvg": {
+    "mode": "scanpy",
+    "top_n": 2,
+    "n_selected": 2
+  }
+}

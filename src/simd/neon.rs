@@ -1,59 +1,78 @@
+//! AArch64 NEON `log1p`. 4-wide; tail (`len % 4`) defers to scalar.
+
 use core::arch::aarch64::*;
 
 use crate::simd::scalar;
 
 pub fn log1p_inplace(xs: &mut [f32]) {
+    // SAFETY: dispatcher only routes here on aarch64 with NEON.
     unsafe { log1p_inplace_neon(xs) }
 }
 
 #[target_feature(enable = "neon")]
 unsafe fn log1p_inplace_neon(xs: &mut [f32]) {
-    let mut i = 0usize;
-    let len = xs.len();
     let ln2 = vdupq_n_f32(core::f32::consts::LN_2);
+    let half = vdupq_n_f32(0.5);
     let one = vdupq_n_f32(1.0);
     let two = vdupq_n_f32(2.0);
-    let c0 = vdupq_n_f32(1.0);
-    let c1 = vdupq_n_f32(1.0 / 3.0);
-    let c2 = vdupq_n_f32(1.0 / 5.0);
-    let c3 = vdupq_n_f32(1.0 / 7.0);
-    let c4 = vdupq_n_f32(1.0 / 9.0);
-    let exp_mask = vdupq_n_u32(0x7f800000u32);
-    let mant_mask = vdupq_n_u32(0x007fffffu32);
-    let one_bits = vdupq_n_u32(0x3f800000u32);
+
+    let c1 = vdupq_n_f32(1.0);
+    let c3 = vdupq_n_f32(1.0 / 3.0);
+    let c5 = vdupq_n_f32(1.0 / 5.0);
+    let c7 = vdupq_n_f32(1.0 / 7.0);
+    let c9 = vdupq_n_f32(1.0 / 9.0);
+    let c11 = vdupq_n_f32(1.0 / 11.0);
+
+    let exp_mask = vdupq_n_u32(0x7f80_0000);
+    let mant_mask = vdupq_n_u32(0x007f_ffff);
+    let one_bits = vdupq_n_u32(0x3f80_0000);
     let bias = vdupq_n_s32(127);
+    let sqrt2_bits = vdupq_n_u32(0x3fb5_04f3);
 
-    while i + 4 <= len {
-        let x = unsafe { vld1q_f32(xs.as_ptr().add(i)) };
-        let y = vaddq_f32(x, one);
+    let len = xs.len();
+    let chunks = len / 4;
+
+    for chunk in 0..chunks {
+        let off = chunk * 4;
+        // SAFETY: `off + 4 <= len` by construction of `chunks`.
+        let x = unsafe { vld1q_f32(xs.as_ptr().add(off)) };
+        let y = vaddq_f32(one, x);
         let bits = vreinterpretq_u32_f32(y);
-        let exp = vshrq_n_u32(vandq_u32(bits, exp_mask), 23);
-        let exp = vsubq_s32(vreinterpretq_s32_u32(exp), bias);
-        let mant = vorrq_u32(vandq_u32(bits, mant_mask), one_bits);
-        let m = vreinterpretq_f32_u32(mant);
 
-        let m_minus1 = vsubq_f32(m, one);
-        let m_plus1 = vaddq_f32(m, one);
-        let y = vdivq_f32(m_minus1, m_plus1);
-        let y2 = vmulq_f32(y, y);
+        let exp_raw = vshrq_n_u32(vandq_u32(bits, exp_mask), 23);
+        let exp_i = vsubq_s32(vreinterpretq_s32_u32(exp_raw), bias);
 
-        let mut poly = vmulq_f32(c4, y2);
-        poly = vaddq_f32(poly, c3);
-        poly = vmulq_f32(poly, y2);
-        poly = vaddq_f32(poly, c2);
-        poly = vmulq_f32(poly, y2);
-        poly = vaddq_f32(poly, c1);
-        poly = vmulq_f32(poly, y2);
-        poly = vaddq_f32(poly, c0);
+        let m_bits = vorrq_u32(vandq_u32(bits, mant_mask), one_bits);
+        let mut m = vreinterpretq_f32_u32(m_bits);
+        let mut e = vcvtq_f32_s32(exp_i);
 
-        let logm = vmulq_f32(two, vmulq_f32(y, poly));
-        let exp_f = vcvtq_f32_s32(exp);
-        let out = vaddq_f32(logm, vmulq_f32(exp_f, ln2));
-        unsafe { vst1q_f32(xs.as_mut_ptr().add(i), out) };
-        i += 4;
+        // m > sqrt(2): halve m, bump e.
+        let cmp = vcgtq_u32(m_bits, sqrt2_bits);
+        let m_half = vmulq_f32(m, half);
+        m = vbslq_f32(cmp, m_half, m);
+        let inc_bits = vandq_u32(cmp, vreinterpretq_u32_f32(one));
+        e = vaddq_f32(e, vreinterpretq_f32_u32(inc_bits));
+
+        let z = vdivq_f32(vsubq_f32(m, one), vaddq_f32(m, one));
+        let z2 = vmulq_f32(z, z);
+
+        // vfmaq_f32(a, b, c) -> a + b*c
+        let mut p = c11;
+        p = vfmaq_f32(c9, p, z2);
+        p = vfmaq_f32(c7, p, z2);
+        p = vfmaq_f32(c5, p, z2);
+        p = vfmaq_f32(c3, p, z2);
+        p = vfmaq_f32(c1, p, z2);
+
+        let log_m = vmulq_f32(two, vmulq_f32(z, p));
+        let out = vfmaq_f32(log_m, e, ln2);
+
+        // SAFETY: same bound as the load.
+        unsafe { vst1q_f32(xs.as_mut_ptr().add(off), out) };
     }
 
-    if i < len {
-        scalar::log1p_inplace(&mut xs[i..]);
+    let tail_start = chunks * 4;
+    if tail_start < len {
+        scalar::log1p_inplace(&mut xs[tail_start..]);
     }
 }

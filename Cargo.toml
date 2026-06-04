@@ -1,7 +1,7 @@
 [package]
 name = "kira-scg"
 description = "Rust CLI for preprocessing single-cell RNA-seq count matrices."
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -11,19 +11,19 @@ keywords = [
     "genomics",
     "single-cell-genomics",
     "dna",
-    "mtx"
+    "mtx",
 ]
 categories = [
     "science",
     "science::bioinformatics",
     "science::bioinformatics::sequence-analysis",
     "command-line-utilities",
-    "algorithms"
+    "algorithms",
 ]
 
 [features]
 default = ["threads"]
-threads = ["rayon"]
+threads = ["dep:rayon"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -34,21 +34,16 @@ kira-scio = { version = "0.1", default-features = false }
 rayon = { version = "1", optional = true }
 rand = "0.8"
 rand_distr = "0.4"
-anndata = { version = "0.3", default-features = false, optional = true }
-anndata-hdf5 = { version = "0.3", default-features = false, optional = true }
 hdf5 = "0.8"
 hdf5-sys = { version = "0.8", features = ["static"] }
+ndarray = "0.15"
+faer = "0.22"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-blas-src = { version = "0.8", features = ["accelerate"] }
-lapack-src = { version = "0.10", features = ["accelerate"] }
-cblas = "0.4"
-lapack = "0.20"
+[dev-dependencies]
+approx = "0.5"
 
-[target.'cfg(all(not(target_os = "macos"), not(target_os = "windows")))'.dependencies]
-blas-src = { version = "0.8", features = ["openblas"] }
-lapack-src = { version = "0.10", features = ["openblas"] }
-cblas = "0.4"
-lapack = "0.20"
-
-[target.'cfg(target_os = "windows")'.dependencies]
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

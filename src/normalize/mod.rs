@@ -1,92 +1,95 @@
+use kira_scio::SoaCscMatrix;
+
 use crate::error::{Error, Result};
 use crate::simd;
-use crate::sparse::SparseCSC;
 
 #[derive(Debug, Clone, Copy)]
 pub struct NormalizeConfig {
     pub scale_factor: f32,
 }
 
+/// In-place library-size scaling + log1p. Single fused pass per column.
 pub fn log_normalize_csc(
-    matrix: &mut SparseCSC,
+    matrix: &mut SoaCscMatrix,
     scale_factor: f32,
     threads_enabled: bool,
 ) -> Result<()> {
-    if scale_factor <= 0.0 {
-        return Err(Error::invalid("scale_factor must be > 0"));
+    if !(scale_factor.is_finite() && scale_factor > 0.0) {
+        return Err(Error::invalid("scale_factor must be finite and > 0"));
     }
 
-    let n_cols = matrix.n_cols;
     let col_ptr = &matrix.col_ptr;
-    let values = &matrix.values;
-    let mut totals = vec![0f32; n_cols];
+    let values = matrix.values.as_mut_slice();
 
     #[cfg(feature = "threads")]
-    if threads_enabled {
+    {
         use rayon::prelude::*;
-        totals.par_iter_mut().enumerate().for_each(|(c, out)| {
-            let start = col_ptr[c] as usize;
-            let end = col_ptr[c + 1] as usize;
-            let mut sum = 0f32;
-            for &v in &values[start..end] {
-                sum += v;
-            }
-            *out = if sum > 0.0 { sum } else { 1.0 };
-        });
-    } else {
-        for c in 0..n_cols {
-            let start = col_ptr[c] as usize;
-            let end = col_ptr[c + 1] as usize;
-            let mut sum = 0f32;
-            for &v in &values[start..end] {
-                sum += v;
-            }
-            totals[c] = if sum > 0.0 { sum } else { 1.0 };
+        if threads_enabled {
+            let n_cols = matrix.n_cells;
+            let columns = build_column_views(values, col_ptr, n_cols);
+            columns
+                .into_par_iter()
+                .for_each(|slice| process_column(slice, scale_factor));
+            return Ok(());
         }
     }
 
     #[cfg(not(feature = "threads"))]
     {
         let _ = threads_enabled;
-        for c in 0..n_cols {
-            let start = col_ptr[c] as usize;
-            let end = col_ptr[c + 1] as usize;
-            let mut sum = 0f32;
-            for &v in &values[start..end] {
-                sum += v;
-            }
-            totals[c] = if sum > 0.0 { sum } else { 1.0 };
-        }
     }
 
-    #[cfg(feature = "threads")]
-    if threads_enabled {
-        use rayon::prelude::*;
-        let values_ptr = matrix.values.as_mut_ptr() as usize;
-        (0..n_cols).into_par_iter().for_each(|c| unsafe {
-            let start = col_ptr[c] as usize;
-            let end = col_ptr[c + 1] as usize;
-            let inv = scale_factor / totals[c];
-            let ptr = values_ptr as *mut f32;
-            let slice = std::slice::from_raw_parts_mut(ptr.add(start), end - start);
-            for v in slice.iter_mut() {
-                *v *= inv;
-            }
-            simd::log1p_inplace(slice);
-        });
-        return Ok(());
-    }
-
-    let values = &mut matrix.values;
+    let n_cols = matrix.n_cells;
     for c in 0..n_cols {
-        let start = col_ptr[c] as usize;
-        let end = col_ptr[c + 1] as usize;
-        let inv = scale_factor / totals[c];
-        for v in &mut values[start..end] {
-            *v *= inv;
-        }
-        simd::log1p_inplace(&mut values[start..end]);
+        let start = col_ptr[c];
+        let end = col_ptr[c + 1];
+        process_column(&mut values[start..end], scale_factor);
     }
-
     Ok(())
+}
+
+#[inline]
+fn process_column(slice: &mut [f32], scale_factor: f32) {
+    if slice.is_empty() {
+        return;
+    }
+    let mut total: f32 = 0.0;
+    for &v in slice.iter() {
+        total += v;
+    }
+    if total <= 0.0 {
+        return;
+    }
+    let inv = scale_factor / total;
+    for v in slice.iter_mut() {
+        *v *= inv;
+    }
+    simd::log1p_inplace(slice);
+}
+
+/// Disjoint per-column mutable windows via repeated `split_at_mut`. Safe, no aliasing.
+#[cfg(feature = "threads")]
+fn build_column_views<'a>(
+    mut values: &'a mut [f32],
+    col_ptr: &[usize],
+    n_cols: usize,
+) -> Vec<&'a mut [f32]> {
+    let mut out: Vec<&'a mut [f32]> = Vec::with_capacity(n_cols);
+    let mut consumed: usize = 0;
+    for c in 0..n_cols {
+        let start = col_ptr[c];
+        let end = col_ptr[c + 1];
+        debug_assert!(start >= consumed, "col_ptr not monotonic");
+        let skip = start - consumed;
+        if skip > 0 {
+            let (_, rest) = values.split_at_mut(skip);
+            values = rest;
+        }
+        let take = end - start;
+        let (col_slice, rest) = values.split_at_mut(take);
+        values = rest;
+        out.push(col_slice);
+        consumed = end;
+    }
+    out
 }

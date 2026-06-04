@@ -1,25 +1,25 @@
 use crate::error::Result;
-use crate::hvg::HVGResult;
+use crate::hvg::{HVGResult, select_top_indices};
 
+/// Log-log LOESS fit of (mean, variance); rank by positive residual.
 pub fn run_kira_hvg(means: Vec<f32>, variances: Vec<f32>, top_n: usize) -> Result<HVGResult> {
     let n = means.len();
     let mut dispersions = vec![0f32; n];
     let mut residuals = vec![f32::NEG_INFINITY; n];
 
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
-    let mut idxs = Vec::new();
+    let mut xs: Vec<f32> = Vec::with_capacity(n);
+    let mut ys: Vec<f32> = Vec::with_capacity(n);
+    let mut idxs: Vec<usize> = Vec::with_capacity(n);
+
     for i in 0..n {
         let m = means[i];
         let v = variances[i];
+        dispersions[i] = if m > 0.0 { v / m } else { 0.0 };
         if m > 0.0 && v > 0.0 {
-            let lm = m.ln();
-            let lv = v.ln();
-            xs.push(lm);
-            ys.push(lv);
+            xs.push(m.ln());
+            ys.push(v.ln());
             idxs.push(i);
         }
-        dispersions[i] = if m > 0.0 { v / m } else { 0.0 };
     }
 
     if xs.len() < 5 {
@@ -32,44 +32,32 @@ pub fn run_kira_hvg(means: Vec<f32>, variances: Vec<f32>, top_n: usize) -> Resul
         ));
     }
 
-    let mut order: Vec<usize> = (0..xs.len()).collect();
-    order.sort_by(|&a, &b| {
-        xs[a]
-            .partial_cmp(&xs[b])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    // Permutation-sort so xs/ys/idxs stay aligned with a single sort pass.
+    let mut perm: Vec<u32> = (0..xs.len() as u32).collect();
+    perm.sort_by(|&a, &b| xs[a as usize].total_cmp(&xs[b as usize]));
+    let xs_sorted: Vec<f32> = perm.iter().map(|&p| xs[p as usize]).collect();
+    let ys_sorted: Vec<f32> = perm.iter().map(|&p| ys[p as usize]).collect();
+    let idxs_sorted: Vec<usize> = perm.iter().map(|&p| idxs[p as usize]).collect();
 
-    let mut xs_sorted = vec![0f32; xs.len()];
-    let mut ys_sorted = vec![0f32; ys.len()];
-    let mut idxs_sorted = vec![0usize; idxs.len()];
-    for (pos, &i) in order.iter().enumerate() {
-        xs_sorted[pos] = xs[i];
-        ys_sorted[pos] = ys[i];
-        idxs_sorted[pos] = idxs[i];
-    }
-
+    let m = xs_sorted.len();
     let span = 0.3f32;
-    let k = ((xs_sorted.len() as f32 * span).round() as usize)
-        .max(5)
-        .min(xs_sorted.len());
+    let k = ((m as f32 * span).round() as usize).max(5).min(m);
 
-    for i in 0..xs_sorted.len() {
+    for i in 0..m {
         let half = k / 2;
-        let start = i.saturating_sub(half);
+        let mut start = i.saturating_sub(half);
         let mut end = start + k;
-        if end > xs_sorted.len() {
-            end = xs_sorted.len();
+        if end > m {
+            end = m;
+            start = end.saturating_sub(k);
         }
-        let start = end.saturating_sub(k);
 
         let x0 = xs_sorted[i];
-        let mut max_dist = 0f32;
-        for j in start..end {
-            let d = (xs_sorted[j] - x0).abs();
-            if d > max_dist {
-                max_dist = d;
-            }
-        }
+
+        // Sorted xs: max distance is at one of the window endpoints.
+        let left_d = (x0 - xs_sorted[start]).abs();
+        let right_d = (xs_sorted[end - 1] - x0).abs();
+        let max_dist = left_d.max(right_d);
         if max_dist == 0.0 {
             continue;
         }
@@ -93,13 +81,14 @@ pub fn run_kira_hvg(means: Vec<f32>, variances: Vec<f32>, top_n: usize) -> Resul
         }
 
         let denom = sw * swxx - swx * swx;
-        let (a, b) = if denom.abs() > 1e-12 {
+        // Tolerance at the f32 scale of sw² (not 1e-12, which is below f32 eps).
+        let tol = (sw * sw).max(1.0) * 1e-6;
+        let (a, b) = if denom.abs() > tol {
             let b = (sw * swxy - swx * swy) / denom;
             let a = (swy - b * swx) / sw;
             (a, b)
         } else {
-            let a = swy / sw;
-            (a, 0.0)
+            (swy / sw, 0.0)
         };
 
         let pred = a + b * x0;
@@ -116,6 +105,7 @@ pub fn run_kira_hvg(means: Vec<f32>, variances: Vec<f32>, top_n: usize) -> Resul
     ))
 }
 
+#[inline]
 fn tricube(t: f32) -> f32 {
     if t <= 0.0 {
         0.0
@@ -132,22 +122,7 @@ fn basic_result(
     residuals: Vec<f32>,
     top_n: usize,
 ) -> HVGResult {
-    let n = means.len();
-    let mut order: Vec<(f32, usize)> = (0..n).map(|i| (residuals[i], i)).collect();
-    order.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.cmp(&b.1))
-    });
-
-    let top = top_n.min(n);
-    let mut highly_variable = vec![false; n];
-    let mut highly_variable_rank = vec![-1i32; n];
-    for (rank, &(_, idx)) in order.iter().take(top).enumerate() {
-        highly_variable[idx] = true;
-        highly_variable_rank[idx] = rank as i32;
-    }
-
+    let (highly_variable, highly_variable_rank) = select_top_indices(&residuals, top_n);
     HVGResult {
         means,
         variances,

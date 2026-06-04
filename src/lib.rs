@@ -8,7 +8,8 @@ pub mod pca;
 pub mod pipeline;
 pub mod qc;
 pub mod simd;
-pub mod sparse;
 pub mod types;
 
 pub use error::{Error, Result};
+
+pub use kira_scio::SoaCscMatrix as Matrix;

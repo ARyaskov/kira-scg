@@ -11,7 +11,7 @@ use kira_scg::hvg::HVGMode;
 use kira_scg::normalize::NormalizeConfig;
 use kira_scg::pca::PCAConfig;
 use kira_scg::pipeline::{
-    ExportSummary, HvgConfig, PipelineConfig, load_10x_dir, run_qc_and_filter,
+    ExportSummary, HvgConfig, PipelineConfig, QcRequest, load_10x_dir, log_step, run_qc_and_filter,
 };
 
 fn main() -> Result<()> {
@@ -25,9 +25,7 @@ fn main() -> Result<()> {
         } => {
             configure_threads(threads)?;
             let result = load_10x_dir(&input)?;
-            let file = File::create(&out).map_err(|e| Error::io(&out, e))?;
-            serde_json::to_writer_pretty(file, &result.summary)
-                .map_err(|e| Error::invalid(format!("JSON write error: {e}")))?;
+            write_summary(&out, &result.summary)?;
         }
         Command::Qc {
             input,
@@ -48,54 +46,42 @@ fn main() -> Result<()> {
             threads,
         } => {
             configure_threads(threads)?;
+            let threads_enabled = cfg!(feature = "threads");
+
             let cfg = FilterConfig {
                 min_genes_per_cell: min_genes,
                 max_pct_mt: max_mt,
                 min_cells_per_gene: min_cells,
             };
-            let normalize_cfg = if normalize {
-                Some(NormalizeConfig { scale_factor })
-            } else {
-                None
-            };
-            let hvg_mode = if normalize {
-                Some(match hvg_mode {
-                    HvgModeCli::Scanpy => HVGMode::Scanpy,
-                    HvgModeCli::Kira => HVGMode::Kira,
-                })
-            } else {
-                None
-            };
-            let pca_cfg = if pca {
-                Some(PCAConfig {
-                    components: pca_components,
-                    oversample: pca_oversample,
-                    power_iters: pca_power_iters,
-                })
-            } else {
-                None
-            };
-            let mut result = run_qc_and_filter(
-                &input,
-                cfg,
-                normalize_cfg,
+            let normalize_cfg = normalize.then_some(NormalizeConfig { scale_factor });
+            let hvg_mode = normalize.then_some(match hvg_mode {
+                HvgModeCli::Scanpy => HVGMode::Scanpy,
+                HvgModeCli::Kira => HVGMode::Kira,
+            });
+            let pca_cfg = pca.then_some(PCAConfig {
+                components: pca_components,
+                oversample: pca_oversample,
+                power_iters: pca_power_iters,
+            });
+
+            let mut result = run_qc_and_filter(QcRequest {
+                input_dir: &input,
+                filter: cfg,
+                normalize: normalize_cfg,
                 hvg_mode,
                 hvg_top,
                 hvg_bins,
-                pca_cfg,
-                true,
-            )?;
+                pca: pca_cfg,
+                threads_enabled,
+            })?;
+
             if let Some(path) = export_h5ad_path {
                 let t_export = Instant::now();
-                let hvg_cfg = if let Some(mode) = hvg_mode {
-                    Some(HvgConfig {
-                        mode,
-                        top_n: hvg_top,
-                        bins: hvg_bins,
-                    })
-                } else {
-                    None
-                };
+                let hvg_cfg = hvg_mode.map(|mode| HvgConfig {
+                    mode,
+                    top_n: hvg_top,
+                    bins: hvg_bins,
+                });
                 let pipeline_cfg = PipelineConfig {
                     qc: cfg,
                     normalization: normalize_cfg,
@@ -118,54 +104,46 @@ fn main() -> Result<()> {
                 );
                 result.summary.export = Some(ExportSummary {
                     format: "h5ad".to_string(),
-                    path: path.to_string_lossy().to_string(),
+                    path: path.to_string_lossy().into_owned(),
                 });
             }
-            let file = File::create(&out).map_err(|e| Error::io(&out, e))?;
-            serde_json::to_writer_pretty(file, &result.summary)
-                .map_err(|e| Error::invalid(format!("JSON write error: {e}")))?;
+            write_summary(&out, &result.summary)?;
         }
     }
 
+    Ok(())
+}
+
+fn write_summary<T: serde::Serialize>(out: &std::path::Path, value: &T) -> Result<()> {
+    let file = File::create(out).map_err(|e| Error::io(out, e))?;
+    serde_json::to_writer_pretty(file, value)
+        .map_err(|e| Error::invalid(format!("JSON write error: {e}")))?;
     Ok(())
 }
 
 fn configure_threads(threads: Option<usize>) -> Result<()> {
-    if let Some(n) = threads {
-        if n == 0 {
-            return Err(Error::invalid("threads must be > 0"));
-        }
-        #[cfg(feature = "threads")]
-        {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
-                .build_global()
-                .map_err(|e| Error::ThreadPool {
-                    message: e.to_string(),
-                })?;
-        }
-        #[cfg(not(feature = "threads"))]
-        {
-            return Err(Error::FeatureDisabled {
-                feature: "threads",
-                path: std::path::PathBuf::from("(threads)"),
-            });
-        }
+    let Some(n) = threads else {
+        return Ok(());
+    };
+    if n == 0 {
+        return Err(Error::invalid("threads must be > 0"));
     }
-    Ok(())
-}
-
-fn stats_enabled() -> bool {
-    matches!(std::env::var("KIRA_STATS").as_deref(), Ok("1"))
-}
-
-fn log_step(label: &str, start: Instant, extra: &str) {
-    if stats_enabled() {
-        let ms = start.elapsed().as_millis();
-        if extra.is_empty() {
-            println!("[kira-scg] {label} {ms}ms");
-        } else {
-            println!("[kira-scg] {label} {ms}ms {extra}");
-        }
+    #[cfg(feature = "threads")]
+    {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build_global()
+            .map_err(|e| Error::ThreadPool {
+                message: e.to_string(),
+            })?;
+        Ok(())
+    }
+    #[cfg(not(feature = "threads"))]
+    {
+        let _ = n;
+        Err(Error::FeatureDisabled {
+            feature: "threads",
+            path: std::path::PathBuf::from("(threads)"),
+        })
     }
 }

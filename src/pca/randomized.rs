@@ -1,11 +1,15 @@
+//! Randomized PCA via faer (Halko et al. 2011): Y=X·Ω → QR → B=Qᵀ·X → SVD(B).
+//! Power iterations re-orthonormalize after each round for stability.
+
+use faer::linalg::matmul::matmul;
+use faer::linalg::solvers::Svd;
+use faer::{Accum, Mat, Par};
 use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
 
 use crate::error::{Error, Result};
 use crate::hvg::HVGResult;
-use crate::pca::blas;
 use crate::pca::{PCAConfig, PCAResult};
-use crate::sparse::SparseCSC;
 use crate::types::Dataset;
 
 pub fn run_randomized_pca(
@@ -14,18 +18,16 @@ pub fn run_randomized_pca(
     config: PCAConfig,
     threads_enabled: bool,
 ) -> Result<PCAResult> {
-    let (x_row, hvg_indices, hvg_means) = build_hvg_dense(dataset, hvg)?;
+    let (hvg_indices, hvg_means) = collect_hvg_indices_and_means(hvg)?;
     if hvg_indices.is_empty() {
         return Err(Error::invalid("no HVGs selected"));
     }
 
-    let n_cells = dataset.matrix.n_cols;
+    let n_cells = dataset.n_cells();
     let n_hvg = hvg_indices.len();
+    let par = make_par(threads_enabled);
 
-    let mut x_row = x_row;
-    center_rows(&mut x_row, n_cells, n_hvg, &hvg_means, threads_enabled);
-
-    let x_col = row_to_col_major(&x_row, n_cells, n_hvg);
+    let x = build_centered_hvg_matrix(dataset, &hvg_indices, &hvg_means);
 
     let mut k = config.components + config.oversample;
     k = k.min(n_hvg).min(n_cells);
@@ -34,155 +36,83 @@ pub fn run_randomized_pca(
     }
     let n_components = config.components.min(k);
 
-    blas::set_blas_threads_to_one();
-
     let omega = gaussian_matrix(n_hvg, k);
-    let mut y = vec![0f32; n_cells * k];
 
-    blas::sgemm(
-        cblas::Layout::ColumnMajor,
-        cblas::Transpose::None,
-        cblas::Transpose::None,
-        n_cells as i32,
-        k as i32,
-        n_hvg as i32,
+    let mut y = Mat::<f32>::zeros(n_cells, k);
+    matmul(
+        y.as_mut(),
+        Accum::Replace,
+        x.as_ref(),
+        omega.as_ref(),
         1.0,
-        &x_col,
-        n_cells as i32,
-        &omega,
-        n_hvg as i32,
-        0.0,
-        &mut y,
-        n_cells as i32,
+        par,
     );
 
     for _ in 0..config.power_iters {
-        let mut z = vec![0f32; n_hvg * k];
-        blas::sgemm(
-            cblas::Layout::ColumnMajor,
-            cblas::Transpose::Trans,
-            cblas::Transpose::None,
-            n_hvg as i32,
-            k as i32,
-            n_cells as i32,
+        let mut z = Mat::<f32>::zeros(n_hvg, k);
+        matmul(
+            z.as_mut(),
+            Accum::Replace,
+            x.as_ref().transpose(),
+            y.as_ref(),
             1.0,
-            &x_col,
-            n_cells as i32,
-            &y,
-            n_cells as i32,
-            0.0,
-            &mut z,
-            n_hvg as i32,
+            par,
         );
-        blas::sgemm(
-            cblas::Layout::ColumnMajor,
-            cblas::Transpose::None,
-            cblas::Transpose::None,
-            n_cells as i32,
-            k as i32,
-            n_hvg as i32,
+        let z_orth = orthonormalize(&z)
+            .ok_or_else(|| Error::linalg("pca:power-iter:qr-z", "QR factorization failed"))?;
+        matmul(
+            y.as_mut(),
+            Accum::Replace,
+            x.as_ref(),
+            z_orth.as_ref(),
             1.0,
-            &x_col,
-            n_cells as i32,
-            &z,
-            n_hvg as i32,
-            0.0,
-            &mut y,
-            n_cells as i32,
+            par,
         );
+        y = orthonormalize(&y)
+            .ok_or_else(|| Error::linalg("pca:power-iter:qr-y", "QR factorization failed"))?;
     }
 
-    let mut q = y;
-    let mut tau = blas::geqrf(n_cells as i32, k as i32, &mut q, n_cells as i32);
-    blas::orgqr(
-        n_cells as i32,
-        k as i32,
-        k as i32,
-        &mut q,
-        n_cells as i32,
-        &mut tau,
-    );
+    let q = orthonormalize(&y)
+        .ok_or_else(|| Error::linalg("pca:final-qr", "QR factorization failed"))?;
 
-    let mut b = vec![0f32; k * n_hvg];
-    blas::sgemm(
-        cblas::Layout::ColumnMajor,
-        cblas::Transpose::Trans,
-        cblas::Transpose::None,
-        k as i32,
-        n_hvg as i32,
-        n_cells as i32,
+    let mut b = Mat::<f32>::zeros(k, n_hvg);
+    matmul(
+        b.as_mut(),
+        Accum::Replace,
+        q.as_ref().transpose(),
+        x.as_ref(),
         1.0,
-        &q,
-        n_cells as i32,
-        &x_col,
-        n_cells as i32,
-        0.0,
-        &mut b,
-        k as i32,
+        par,
     );
 
-    let mut s = vec![0f32; k];
-    let mut u_hat = vec![0f32; k * k];
-    let mut vt = vec![0f32; k * n_hvg];
-    blas::gesdd(
-        b'S',
-        k as i32,
-        n_hvg as i32,
-        &mut b,
-        k as i32,
-        &mut s,
-        &mut u_hat,
-        k as i32,
-        &mut vt,
-        k as i32,
-    );
+    let svd = Svd::new(b.as_ref()).map_err(|e| Error::linalg("pca:svd", format!("{e:?}")))?;
+    let u_hat = svd.U();
+    let s_diag = svd.S();
+    let vt = svd.V().transpose();
 
-    let mut u_small = vec![0f32; k * n_components];
-    for col in 0..n_components {
-        let src = col * k;
-        let dst = col * k;
-        u_small[dst..dst + k].copy_from_slice(&u_hat[src..src + k]);
-    }
-
-    let mut scores_col = vec![0f32; n_cells * n_components];
-    blas::sgemm(
-        cblas::Layout::ColumnMajor,
-        cblas::Transpose::None,
-        cblas::Transpose::None,
-        n_cells as i32,
-        n_components as i32,
-        k as i32,
+    let u_small = u_hat.subcols(0, n_components);
+    let mut scores_mat = Mat::<f32>::zeros(n_cells, n_components);
+    matmul(
+        scores_mat.as_mut(),
+        Accum::Replace,
+        q.as_ref(),
+        u_small,
         1.0,
-        &q,
-        n_cells as i32,
-        &u_small,
-        k as i32,
-        0.0,
-        &mut scores_col,
-        n_cells as i32,
+        par,
     );
-
-    for comp in 0..n_components {
-        let sigma = s[comp];
-        for row in 0..n_cells {
-            scores_col[comp * n_cells + row] *= sigma;
-        }
-    }
-
-    let scores = col_to_row_major(&scores_col, n_cells, n_components);
-
-    let mut components = vec![0f32; n_components * n_hvg];
-    for comp in 0..n_components {
-        let src = comp * n_hvg;
-        let dst = comp * n_hvg;
-        components[dst..dst + n_hvg].copy_from_slice(&vt[src..src + n_hvg]);
-    }
 
     let denom = (n_cells as f32 - 1.0).max(1.0);
     let mut explained_variance = vec![0f32; n_components];
-    for i in 0..n_components {
-        explained_variance[i] = (s[i] * s[i]) / denom;
+    for j in 0..n_components {
+        let sigma = s_diag[j];
+        explained_variance[j] = sigma * sigma / denom;
+        for i in 0..n_cells {
+            scores_mat[(i, j)] *= sigma;
+        }
     }
+
+    let scores = mat_to_row_major(&scores_mat);
+    let components = matref_to_row_major(vt.subrows(0, n_components));
 
     Ok(PCAResult {
         components,
@@ -191,105 +121,101 @@ pub fn run_randomized_pca(
     })
 }
 
-fn build_hvg_dense(dataset: &Dataset, hvg: &HVGResult) -> Result<(Vec<f32>, Vec<usize>, Vec<f32>)> {
-    let n_genes = dataset.matrix.n_rows;
-    let n_cells = dataset.matrix.n_cols;
-    if hvg.highly_variable.len() != n_genes {
-        return Err(Error::invalid("HVG mask length mismatch"));
+#[inline]
+#[cfg(feature = "threads")]
+fn make_par(threads_enabled: bool) -> Par {
+    if threads_enabled {
+        Par::rayon(0)
+    } else {
+        Par::Seq
     }
-    if hvg.means.len() != n_genes {
-        return Err(Error::invalid("HVG means length mismatch"));
-    }
+}
 
-    let mut hvg_indices = Vec::new();
-    for (i, &hv) in hvg.highly_variable.iter().enumerate() {
-        if hv {
-            hvg_indices.push(i);
-        }
+#[inline]
+#[cfg(not(feature = "threads"))]
+fn make_par(_threads_enabled: bool) -> Par {
+    Par::Seq
+}
+
+fn collect_hvg_indices_and_means(hvg: &HVGResult) -> Result<(Vec<usize>, Vec<f32>)> {
+    if hvg.highly_variable.len() != hvg.means.len() {
+        return Err(Error::invalid("HVG mask / means length mismatch"));
     }
+    let indices: Vec<usize> = hvg
+        .highly_variable
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| v.then_some(i))
+        .collect();
+    let means: Vec<f32> = indices.iter().map(|&i| hvg.means[i]).collect();
+    Ok((indices, means))
+}
+
+/// Dense `(n_cells × n_hvg)` HVG-centered view built directly from the CSC.
+fn build_centered_hvg_matrix(
+    dataset: &Dataset,
+    hvg_indices: &[usize],
+    hvg_means: &[f32],
+) -> Mat<f32> {
+    let n_cells = dataset.n_cells();
+    let n_genes = dataset.n_genes();
     let n_hvg = hvg_indices.len();
-    let mut map = vec![-1i32; n_genes];
+
+    let mut gene_to_hvg = vec![u32::MAX; n_genes];
     for (new_idx, &old_idx) in hvg_indices.iter().enumerate() {
-        map[old_idx] = new_idx as i32;
+        gene_to_hvg[old_idx] = new_idx as u32;
     }
 
-    let mut hvg_means = vec![0f32; n_hvg];
-    for (new_idx, &old_idx) in hvg_indices.iter().enumerate() {
-        hvg_means[new_idx] = hvg.means[old_idx];
-    }
+    // Seed with -mean so adding the sparse value yields the centered cell.
+    let mut mat = Mat::<f32>::from_fn(n_cells, n_hvg, |_, j| -hvg_means[j]);
 
-    let mut x = vec![0f32; n_cells * n_hvg];
     let col_ptr = &dataset.matrix.col_ptr;
     let row_idx = &dataset.matrix.row_idx;
     let values = &dataset.matrix.values;
+
     for c in 0..n_cells {
-        let start = col_ptr[c] as usize;
-        let end = col_ptr[c + 1] as usize;
-        let base = c * n_hvg;
+        let start = col_ptr[c];
+        let end = col_ptr[c + 1];
         for i in start..end {
-            let r = row_idx[i] as usize;
-            let mapped = map[r];
-            if mapped >= 0 {
-                let idx = base + mapped as usize;
-                x[idx] += values[i];
+            let g = row_idx[i];
+            let mapped = gene_to_hvg[g];
+            if mapped != u32::MAX {
+                mat[(c, mapped as usize)] += values[i];
             }
         }
     }
-
-    Ok((x, hvg_indices, hvg_means))
+    mat
 }
 
-fn center_rows(x: &mut [f32], n_rows: usize, n_cols: usize, means: &[f32], threads: bool) {
-    #[cfg(feature = "threads")]
-    if threads {
-        use rayon::prelude::*;
-        x.par_chunks_mut(n_cols).for_each(|row| {
-            for (v, m) in row.iter_mut().zip(means.iter()) {
-                *v -= *m;
-            }
-        });
-        return;
-    }
-
-    #[cfg(not(feature = "threads"))]
-    {
-        let _ = threads;
-    }
-
-    for r in 0..n_rows {
-        let row = &mut x[r * n_cols..(r + 1) * n_cols];
-        for (v, m) in row.iter_mut().zip(means.iter()) {
-            *v -= *m;
-        }
-    }
+fn orthonormalize(m: &Mat<f32>) -> Option<Mat<f32>> {
+    Some(m.qr().compute_thin_Q())
 }
 
-fn gaussian_matrix(rows: usize, cols: usize) -> Vec<f32> {
-    let normal = Normal::new(0.0, 1.0).unwrap();
+fn gaussian_matrix(rows: usize, cols: usize) -> Mat<f32> {
+    let normal = Normal::new(0.0, 1.0).expect("N(0,1) is well-defined");
     let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EED_5EED);
-    let mut out = vec![0f32; rows * cols];
-    for v in out.iter_mut() {
-        *v = normal.sample(&mut rng) as f32;
-    }
-    out
+    Mat::from_fn(rows, cols, |_, _| normal.sample(&mut rng) as f32)
 }
 
-fn row_to_col_major(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut out = vec![0f32; rows * cols];
-    for r in 0..rows {
-        let row = &x[r * cols..(r + 1) * cols];
-        for c in 0..cols {
-            out[c * rows + r] = row[c];
+fn mat_to_row_major(m: &Mat<f32>) -> Vec<f32> {
+    let r = m.nrows();
+    let c = m.ncols();
+    let mut out = vec![0f32; r * c];
+    for i in 0..r {
+        for j in 0..c {
+            out[i * c + j] = m[(i, j)];
         }
     }
     out
 }
 
-fn col_to_row_major(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut out = vec![0f32; rows * cols];
-    for c in 0..cols {
-        for r in 0..rows {
-            out[r * cols + c] = x[c * rows + r];
+fn matref_to_row_major(m: faer::MatRef<'_, f32>) -> Vec<f32> {
+    let r = m.nrows();
+    let c = m.ncols();
+    let mut out = vec![0f32; r * c];
+    for i in 0..r {
+        for j in 0..c {
+            out[i * c + j] = m[(i, j)];
         }
     }
     out

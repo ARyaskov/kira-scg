@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel superseded runs on the same ref (saves CI minutes when a PR is
+# force-pushed or a branch gets new commits).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Surface dependency build issues quickly in CI.
+  CARGO_NET_RETRY: 3
+
+jobs:
+  # ---------------------------------------------------------------------
+  # Lint: rustfmt + clippy. Fast — single Linux runner, blocks the
+  # downstream jobs so a formatting nit doesn't burn 30 minutes of cross-
+  # platform build time before failing.
+  # ---------------------------------------------------------------------
+  lint:
+    name: Lint (fmt + clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+          cache-on-failure: true
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+  # ---------------------------------------------------------------------
+  # Build + test on all three host OSes. PCA is now faer-backed, so the
+  # Windows job genuinely exercises the linalg path that the previous
+  # OpenBLAS-based stack couldn't compile on Windows.
+  # ---------------------------------------------------------------------
+  test:
+    name: Build & Test (${{ matrix.os }})
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: macos-latest
+          - os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.os }}
+          cache-on-failure: true
+
+      # hdf5-sys static feature builds HDF5 from source via CMake. Linux
+      # and macOS runners already ship cmake; Windows runners ship it too
+      # but the build is slower the first time — the rust-cache step
+      # above amortizes it across runs.
+      - name: Show toolchain info
+        run: |
+          rustc --version --verbose
+          cargo --version
+
+      - name: Build (debug, all targets)
+        run: cargo build --all-targets --locked
+
+      - name: Test (debug)
+        run: cargo test --all-targets --locked
+
+      - name: Test (release)
+        run: cargo test --all-targets --release --locked
+
+      - name: Build (release binary)
+        run: cargo build --release --locked
+
+  # ---------------------------------------------------------------------
+  # End-to-end golden checks. Runs only on Linux because the verify
+  # script depends on bash + node. Output JSON shape is platform-
+  # independent, so a single OS suffices.
+  # ---------------------------------------------------------------------
+  golden:
+    name: Golden checks
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node.js (for normalize-summary.mjs)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: golden
+          cache-on-failure: true
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Run golden checks
+        env:
+          KIRA_SCG_BIN: ./target/release/kira-scg
+        run: bash ./scripts/verify-golden.sh

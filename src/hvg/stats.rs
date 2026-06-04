@@ -1,107 +1,129 @@
-use crate::error::{Error, Result};
-use crate::sparse::SparseCSC;
+use kira_scio::SoaCscMatrix;
 
-pub fn gene_mean_variance(matrix: &SparseCSC) -> Result<(Vec<f32>, Vec<f32>)> {
-    let n_genes = matrix.n_rows;
-    let n_cells = matrix.n_cols as f32;
-    if n_cells == 0.0 {
+use crate::error::{Error, Result};
+
+/// Per-gene population mean & variance via direct Welford over the CSC,
+/// with Chan's batch-merge to fold in the implicit zeros.
+pub fn gene_mean_variance(matrix: &SoaCscMatrix) -> Result<(Vec<f32>, Vec<f32>)> {
+    let n_genes = matrix.n_genes;
+    let n_cells = matrix.n_cells;
+    if n_cells == 0 {
         return Err(Error::invalid("n_cells is zero"));
     }
 
-    let nnz = matrix.values.len();
-    let mut rows = Vec::with_capacity(nnz);
-    let mut vals = Vec::with_capacity(nnz);
+    let nz = nonzero_welford(
+        n_genes,
+        n_cells,
+        &matrix.col_ptr,
+        &matrix.row_idx,
+        &matrix.values,
+    );
 
-    for c in 0..matrix.n_cols {
-        let start = matrix.col_ptr[c] as usize;
-        let end = matrix.col_ptr[c + 1] as usize;
-        for i in start..end {
-            rows.push(matrix.row_idx[i]);
-            vals.push(matrix.values[i]);
-        }
-    }
-
-    radix_sort_rows(&mut rows, &mut vals);
-
+    let denom = n_cells as f32;
     let mut means = vec![0f32; n_genes];
     let mut vars = vec![0f32; n_genes];
 
-    let mut idx = 0usize;
     for g in 0..n_genes {
-        let mut count = 0u32;
-        let mut mean = 0f32;
-        let mut m2 = 0f32;
-        while idx < rows.len() && rows[idx] as usize == g {
-            let x = vals[idx];
-            count += 1;
-            let delta = x - mean;
-            mean += delta / count as f32;
-            let delta2 = x - mean;
-            m2 += delta * delta2;
-            idx += 1;
+        let GeneAcc { count, mean, m2 } = nz[g];
+        if count == 0 {
+            continue;
         }
-
-        let zeros = (matrix.n_cols as u32).saturating_sub(count);
-        if zeros > 0 {
-            let n = count as f32;
-            let k = zeros as f32;
-            let total = n + k;
-            if total > 0.0 {
-                let delta = mean;
-                let m2_total = m2 + delta * delta * (n * k / total);
-                mean = (mean * n) / total;
-                m2 = m2_total;
-            }
-        }
-
-        let total = matrix.n_cols as f32;
-        means[g] = mean;
-        vars[g] = if total > 0.0 { m2 / total } else { 0.0 };
+        let n = count as f32;
+        let k = (n_cells as u64 - count) as f32;
+        let total = n + k;
+        // Chan merge with the all-zero batch (delta = mean, M2_B = 0).
+        let m2_total = m2 + mean * mean * (n * k / total);
+        means[g] = (mean * n) / total;
+        vars[g] = m2_total / denom;
     }
 
     Ok((means, vars))
 }
 
-fn radix_sort_rows(rows: &mut [u32], vals: &mut [f32]) {
-    if rows.len() <= 1 {
-        return;
-    }
-    let n = rows.len();
-    let mut tmp_rows = vec![0u32; n];
-    let mut tmp_vals = vec![0f32; n];
-
-    radix_pass(rows, vals, &mut tmp_rows, &mut tmp_vals, 0);
-    radix_pass(&tmp_rows, &tmp_vals, rows, vals, 16);
+#[derive(Clone, Copy, Debug, Default)]
+struct GeneAcc {
+    count: u64,
+    mean: f32,
+    m2: f32,
 }
 
-fn radix_pass(
-    in_rows: &[u32],
-    in_vals: &[f32],
-    out_rows: &mut [u32],
-    out_vals: &mut [f32],
-    shift: u32,
-) {
-    const RADIX: usize = 1 << 16;
-    let mut counts = vec![0u32; RADIX];
-
-    for &r in in_rows {
-        let key = ((r >> shift) & 0xffff) as usize;
-        counts[key] += 1;
+impl GeneAcc {
+    #[inline(always)]
+    fn push(&mut self, x: f32) {
+        self.count += 1;
+        let delta = x - self.mean;
+        self.mean += delta / self.count as f32;
+        let delta2 = x - self.mean;
+        self.m2 += delta * delta2;
     }
 
-    let mut sum = 0u32;
-    for c in counts.iter_mut() {
-        let tmp = *c;
-        *c = sum;
-        sum += tmp;
+    #[inline(always)]
+    fn merge(&mut self, other: &Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = *other;
+            return;
+        }
+        let n_a = self.count as f32;
+        let n_b = other.count as f32;
+        let n_total = n_a + n_b;
+        let delta = other.mean - self.mean;
+        let new_mean = self.mean + delta * (n_b / n_total);
+        let new_m2 = self.m2 + other.m2 + delta * delta * (n_a * n_b / n_total);
+        self.count += other.count;
+        self.mean = new_mean;
+        self.m2 = new_m2;
+    }
+}
+
+fn nonzero_welford(
+    n_genes: usize,
+    n_cells: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &[f32],
+) -> Vec<GeneAcc> {
+    #[cfg(feature = "threads")]
+    {
+        use rayon::prelude::*;
+        (0..n_cells)
+            .into_par_iter()
+            .fold(
+                || vec![GeneAcc::default(); n_genes],
+                |mut acc, c| {
+                    let start = col_ptr[c];
+                    let end = col_ptr[c + 1];
+                    for i in start..end {
+                        let g = row_idx[i];
+                        acc[g].push(values[i]);
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || vec![GeneAcc::default(); n_genes],
+                |mut a, b| {
+                    for (x, y) in a.iter_mut().zip(b.iter()) {
+                        x.merge(y);
+                    }
+                    a
+                },
+            )
     }
 
-    for i in 0..in_rows.len() {
-        let r = in_rows[i];
-        let key = ((r >> shift) & 0xffff) as usize;
-        let pos = counts[key] as usize;
-        out_rows[pos] = r;
-        out_vals[pos] = in_vals[i];
-        counts[key] += 1;
+    #[cfg(not(feature = "threads"))]
+    {
+        let mut acc = vec![GeneAcc::default(); n_genes];
+        for c in 0..n_cells {
+            let start = col_ptr[c];
+            let end = col_ptr[c + 1];
+            for i in start..end {
+                let g = row_idx[i];
+                acc[g].push(values[i]);
+            }
+        }
+        acc
     }
 }

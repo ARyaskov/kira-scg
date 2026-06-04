@@ -65,3 +65,25 @@ Notes:
 - Set `KIRA_STATS=1` to print per-stage timings.
 - Matrix is stored internally as CSC (`u32` indices, `f32` values).
 - Load summary reports discovered matrix/features/barcodes paths.
+
+## Visual Validation (Golden Checks)
+Use the built-in smoke/golden checker to verify that utility output is still correct on fixed 10x fixtures.
+
+```bash
+# regenerate golden files from current behavior
+./scripts/verify-golden.sh --update
+
+# run checks and see PASS/FAIL + before/after table
+./scripts/verify-golden.sh
+```
+
+What it validates:
+- `load` summary for clean/dirty fixtures.
+- `qc` summary for three scenarios (strict clean, strict dirty, normalize+hvg).
+- Stable comparison via normalized fields (`input_dir`, discovered file paths, SIMD backend).
+
+If your binary is not at `target/debug/kira-scg.exe`, set:
+
+```bash
+KIRA_SCG_BIN=/path/to/kira-scg ./scripts/verify-golden.sh
+```
