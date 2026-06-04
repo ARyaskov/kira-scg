@@ -17,3 +17,7 @@ target/
 
 .idea/
 data/
+.claude/
+.cursor/
+*.log
+*.tmp
