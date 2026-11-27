@@ -60,7 +60,10 @@ pub struct QcResult {
 #[derive(Debug, Serialize)]
 pub struct QcSummary {
     pub stage: String,
-    pub input_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_dir: Option<String>,
+    pub tool_version: &'static str,
+    pub threads: usize,
     pub thresholds: QcThresholds,
     pub filter_order: FilterOrder,
     pub mitochondrial_annotation: String,
@@ -117,21 +120,91 @@ pub struct NormalizationSummary {
 pub struct HvgSummary {
     pub mode: String,
     pub top_n: usize,
+    pub bins: usize,
     pub n_selected: usize,
 }
 
 #[derive(Debug, Serialize)]
 pub struct PcaSummary {
     pub components: usize,
+    pub actual_components: usize,
     pub oversample: usize,
     pub power_iters: usize,
 }
 
-pub struct PipelineConfig {
+pub struct PipelinePlan {
     pub qc: FilterConfig,
+    pub filter_order: FilterOrder,
+    pub mito_genes: Option<MitoAnnotation>,
+    pub threads: Option<usize>,
     pub normalization: Option<NormalizeConfig>,
     pub hvg: Option<HvgConfig>,
     pub pca: Option<PCAConfig>,
+}
+
+pub struct MitoAnnotation {
+    source: String,
+    genes: HashSet<String>,
+}
+
+impl MitoAnnotation {
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let list = std::fs::read_to_string(path).map_err(|error| Error::io(path, error))?;
+        let genes = list
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect();
+        Ok(Self {
+            source: path.to_string_lossy().into_owned(),
+            genes,
+        })
+    }
+}
+
+impl PipelinePlan {
+    pub fn validate(&self) -> Result<()> {
+        validate_threads(self.threads)?;
+        if !(0.0..=1.0).contains(&self.qc.max_pct_mt) {
+            return Err(Error::invalid("max_mt must be a fraction between 0 and 1"));
+        }
+        if let Some(normalization) = self.normalization
+            && !(normalization.scale_factor.is_finite() && normalization.scale_factor > 0.0)
+        {
+            return Err(Error::invalid("scale_factor must be finite and > 0"));
+        }
+        if let Some(hvg) = &self.hvg {
+            if self.normalization.is_none() {
+                return Err(Error::invalid("HVG requires normalization"));
+            }
+            if hvg.top_n == 0 || (!matches!(hvg.mode, HVGMode::Kira) && hvg.bins == 0) {
+                return Err(Error::invalid("HVG top and dispersion bins must be > 0"));
+            }
+        }
+        if let Some(pca) = self.pca {
+            if self.hvg.is_none() {
+                return Err(Error::invalid("PCA requires HVG"));
+            }
+            if pca.components == 0 || pca.components.checked_add(pca.oversample).is_none() {
+                return Err(Error::invalid("invalid PCA components or oversampling"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_threads(threads: Option<usize>) -> Result<()> {
+    if threads == Some(0) {
+        return Err(Error::invalid("threads must be > 0"));
+    }
+    if threads.is_some() && !cfg!(feature = "threads") {
+        return Err(Error::FeatureDisabled {
+            feature: "threads",
+            path: "(threads)".into(),
+        });
+    }
+    Ok(())
 }
 
 pub struct HvgConfig {
@@ -157,9 +230,9 @@ pub fn log_step(label: &str, start: Instant, extra: &str) {
     }
     let ms = start.elapsed().as_millis();
     if extra.is_empty() {
-        println!("[kira-scg] {label} {ms}ms");
+        eprintln!("[kira-scg] {label} {ms}ms");
     } else {
-        println!("[kira-scg] {label} {ms}ms {extra}");
+        eprintln!("[kira-scg] {label} {ms}ms {extra}");
     }
 }
 
@@ -241,80 +314,52 @@ pub fn load_10x_dir(input_dir: &Path) -> Result<DatasetAndSummary> {
     Ok(DatasetAndSummary { dataset, summary })
 }
 
-/// One-shot description of a `qc` pipeline invocation.
-#[derive(Debug, Clone)]
-pub struct QcRequest<'a> {
-    pub input_dir: &'a Path,
-    pub filter: FilterConfig,
-    pub filter_order: FilterOrder,
-    pub mito_genes: Option<&'a Path>,
-    pub normalize: Option<NormalizeConfig>,
-    pub hvg_mode: Option<HVGMode>,
-    pub hvg_top: usize,
-    pub hvg_bins: usize,
-    pub pca: Option<PCAConfig>,
-    pub threads_enabled: bool,
+/// Run the validated plan on a dataset supplied by any input adapter.
+pub fn run(dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
+    plan.validate()?;
+    #[cfg(feature = "threads")]
+    if let Some(threads) = plan.threads {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|error| Error::ThreadPool {
+                message: error.to_string(),
+            })?;
+        return pool.install(|| run_stages(dataset, plan));
+    }
+    run_stages(dataset, plan)
 }
 
-pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
-    let QcRequest {
-        input_dir,
-        filter: cfg,
-        filter_order,
-        mito_genes,
-        normalize,
-        hvg_mode,
-        hvg_top,
-        hvg_bins,
-        pca,
-        threads_enabled,
-    } = req;
-
+fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
+    let cfg = plan.qc;
+    #[cfg(feature = "threads")]
+    let threads = rayon::current_num_threads();
+    #[cfg(not(feature = "threads"))]
+    let threads = 1;
     let overall = Instant::now();
-
-    let t_load = Instant::now();
-    if !(0.0..=1.0).contains(&cfg.max_pct_mt) {
-        return Err(Error::invalid("max_mt must be a fraction between 0 and 1"));
-    }
-    let mut loaded = load_10x_dir(input_dir)?;
-    let mitochondrial_annotation = if let Some(path) = mito_genes {
-        let list = std::fs::read_to_string(path).map_err(|error| Error::io(path, error))?;
-        let genes: HashSet<_> = list
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .collect();
-        for gene in loaded.dataset.genes_mut() {
-            gene.is_mito = genes.contains(&*gene.id) || genes.contains(&*gene.name);
+    let mitochondrial_annotation = if let Some(annotation) = &plan.mito_genes {
+        for gene in dataset.genes_mut() {
+            gene.is_mito =
+                annotation.genes.contains(&*gene.id) || annotation.genes.contains(&*gene.name);
         }
-        path.to_string_lossy().into_owned()
+        annotation.source.clone()
     } else {
         "prefixes".to_string()
     };
-    log_step(
-        "load",
-        t_load,
-        &format!(
-            "n_cells={} n_genes={} nnz={}",
-            loaded.dataset.n_cells(),
-            loaded.dataset.n_genes(),
-            loaded.dataset.nnz()
-        ),
-    );
     let before = QcCounts {
-        n_cells: loaded.dataset.n_cells(),
-        n_genes: loaded.dataset.n_genes(),
-        nnz: loaded.dataset.nnz(),
+        n_cells: dataset.n_cells(),
+        n_genes: dataset.n_genes(),
+        nnz: dataset.nnz(),
     };
 
     let t_qc = Instant::now();
-    let pre_cell_qc = compute_cell_qc(loaded.dataset.matrix(), loaded.dataset.genes())?;
+    let pre_cell_qc = compute_cell_qc(dataset.matrix(), dataset.genes())?;
     let keep_cell = build_cell_mask(&pre_cell_qc, &cfg);
-    let gene_cell_mask = match filter_order {
+    let gene_cell_mask = match plan.filter_order {
         FilterOrder::Simultaneous => None,
         FilterOrder::CellsFirst => Some(keep_cell.as_slice()),
     };
-    let pre_gene_qc = compute_gene_qc_for_cells(loaded.dataset.matrix(), gene_cell_mask)?;
+    let pre_gene_qc = compute_gene_qc_for_cells(dataset.matrix(), gene_cell_mask)?;
     let keep_gene = build_gene_mask(&pre_gene_qc, &cfg);
     let removal_reasons = RemovalReasons {
         cells_below_min_genes: pre_cell_qc
@@ -332,7 +377,7 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
     log_step("qc-pre", t_qc, "");
 
     let t_filter = Instant::now();
-    let mut dataset = filter_dataset(loaded.dataset, &keep_gene, &keep_cell)?;
+    let mut dataset = filter_dataset(dataset, &keep_gene, &keep_cell)?;
     log_step(
         "filter",
         t_filter,
@@ -349,10 +394,10 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
     let gene_qc = compute_gene_qc(dataset.matrix())?;
     log_step("qc-post", t_qc_post, "");
 
-    let counts = normalize.map(|_| dataset.matrix().values.clone());
-    let normalization = if let Some(cfg) = normalize {
+    let counts = plan.normalization.map(|_| dataset.matrix().values.clone());
+    let normalization = if let Some(cfg) = plan.normalization {
         let t_norm = Instant::now();
-        let out = run_normalization(&mut dataset, cfg, threads_enabled)?;
+        let out = run_normalization(&mut dataset, cfg, threads > 1)?;
         log_step(
             "normalize",
             t_norm,
@@ -365,12 +410,10 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
 
     let mut hvg_result = None;
     let mut hvg_summary = None;
-    if let Some(mode) = hvg_mode {
-        if normalization.is_none() {
-            return Err(Error::invalid("HVG requires normalization"));
-        }
+    if let Some(config) = &plan.hvg {
         let t_hvg = Instant::now();
-        let hvg = run_hvg(dataset.matrix(), mode, hvg_top, hvg_bins)?;
+        let hvg_top = config.top_n;
+        let hvg = run_hvg(dataset.matrix(), config.mode, hvg_top, config.bins)?;
         let n_selected = hvg.highly_variable.iter().filter(|&&v| v).count();
         log_step(
             "hvg",
@@ -378,8 +421,9 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
             &format!("selected={n_selected} top_n={hvg_top}"),
         );
         hvg_summary = Some(HvgSummary {
-            mode: mode.name().to_string(),
+            mode: config.mode.name().to_string(),
             top_n: hvg_top,
+            bins: config.bins,
             n_selected,
         });
         hvg_result = Some(hvg);
@@ -387,12 +431,12 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
 
     let mut pca_result = None;
     let mut pca_summary = None;
-    if let Some(cfg) = pca {
+    if let Some(cfg) = plan.pca {
         let hvg = hvg_result
             .as_ref()
             .ok_or_else(|| Error::invalid("PCA requires HVG"))?;
         let t_pca = Instant::now();
-        let result = run_pca(&dataset, hvg, cfg, threads_enabled)?;
+        let result = run_pca(&dataset, hvg, cfg, threads > 1)?;
         log_step(
             "pca",
             t_pca,
@@ -403,6 +447,7 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
         );
         pca_summary = Some(PcaSummary {
             components: cfg.components,
+            actual_components: result.explained_variance.len(),
             oversample: cfg.oversample,
             power_iters: cfg.power_iters,
         });
@@ -421,13 +466,15 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
 
     let summary = QcSummary {
         stage: "qc".to_string(),
-        input_dir: input_dir.to_string_lossy().into_owned(),
+        input_dir: None,
+        tool_version: env!("CARGO_PKG_VERSION"),
+        threads,
         thresholds: QcThresholds {
             min_genes_per_cell: cfg.min_genes_per_cell,
             max_pct_mt: cfg.max_pct_mt,
             min_cells_per_gene: cfg.min_cells_per_gene,
         },
-        filter_order,
+        filter_order: plan.filter_order,
         mitochondrial_annotation,
         removal_reasons,
         before,

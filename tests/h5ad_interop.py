@@ -96,6 +96,35 @@ def main(binary):
             "genes_below_min_cells": 0,
         }
 
+        report = out / "normalized-only.json"
+        output = out / "normalized-only.h5ad"
+        subprocess.run(
+            [
+                binary, "qc", "--input", fixture, "--out", report,
+                "--min-genes", "2", "--min-cells", "1", "--max-mt", "1",
+                "--normalize", "--no-hvg", "--threads", "2", "--export-h5ad", output,
+            ],
+            check=True,
+        )
+        summary = json.loads(report.read_text())
+        data = anndata.read_h5ad(output)
+        assert summary["threads"] == data.uns["kira_scg"]["threads"] == 2
+        assert summary["tool_version"] == data.uns["kira_scg"]["tool_version"]
+        assert "hvg" not in summary
+        assert "highly_variable" not in data.var
+        np.testing.assert_array_equal(data.layers["counts"].toarray(), counts)
+
+        invalid = subprocess.run(
+            [
+                binary, "qc", "--input", out / "missing", "--out", out / "invalid.json",
+                "--hvg-mode", "scanpy-seurat",
+            ],
+            capture_output=True,
+        )
+        assert invalid.returncode != 0
+        assert b"HVG requires normalization" in invalid.stderr
+        assert not (out / "invalid.json").exists()
+
 
 if __name__ == "__main__":
     main(sys.argv[1])

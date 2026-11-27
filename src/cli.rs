@@ -48,8 +48,12 @@ pub enum Command {
         normalize: bool,
         #[arg(long, default_value_t = 10000.0)]
         scale_factor: f32,
-        #[arg(long, value_enum, default_value_t = HvgModeCli::LegacyDispersion)]
-        hvg_mode: HvgModeCli,
+        /// Defaults to legacy-dispersion when normalization is enabled.
+        #[arg(long, value_enum)]
+        hvg_mode: Option<HvgModeCli>,
+        /// Run normalization without selecting highly variable genes.
+        #[arg(long, conflicts_with = "hvg_mode")]
+        no_hvg: bool,
         #[arg(long, default_value_t = 2000)]
         hvg_top: usize,
         #[arg(long, default_value_t = 20)]

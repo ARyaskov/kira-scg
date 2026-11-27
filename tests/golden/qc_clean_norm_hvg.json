@@ -1,6 +1,8 @@
 {
   "stage": "qc",
   "input_dir": "<INPUT_DIR>",
+  "tool_version": "0.2.0",
+  "threads": "<THREADS>",
   "thresholds": {
     "min_genes_per_cell": 1,
     "max_pct_mt": 1,
@@ -36,6 +38,7 @@
   "hvg": {
     "mode": "legacy-dispersion",
     "top_n": 2,
+    "bins": 5,
     "n_selected": 2
   }
 }

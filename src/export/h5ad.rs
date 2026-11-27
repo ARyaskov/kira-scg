@@ -7,12 +7,12 @@ use crate::error::{Error, Result};
 use crate::hvg::HVGResult;
 use crate::output::write_atomic;
 use crate::pca::PCAResult;
-use crate::pipeline::{PipelineConfig, QcResult};
+use crate::pipeline::{QcResult, QcSummary};
 use crate::qc::{CellQC, GeneQC};
 use crate::types::Dataset;
 
 /// Write a Scanpy-compatible `.h5ad`. Overwrites any existing file at `path`.
-pub fn export_h5ad(path: &Path, result: &QcResult, config: &PipelineConfig) -> Result<()> {
+pub fn export_h5ad(path: &Path, result: &QcResult) -> Result<()> {
     let dataset = &result.dataset;
     let cell_qc = &result.cell_qc;
     let gene_qc = &result.gene_qc;
@@ -32,7 +32,7 @@ pub fn export_h5ad(path: &Path, result: &QcResult, config: &PipelineConfig) -> R
         if let Some(pca) = &result.pca {
             write_obsm(&file, dataset, pca)?;
         }
-        write_uns(&file, config, result)?;
+        write_uns(&file, &result.summary)?;
         file.close().map_err(|error| Error::hdf5("close", error))
     })
 }
@@ -213,7 +213,7 @@ fn write_obsm(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<(
     set_encoding(&scores, "array", "0.2.0")
 }
 
-fn write_uns(file: &hdf5::File, config: &PipelineConfig, result: &QcResult) -> Result<()> {
+fn write_uns(file: &hdf5::File, summary: &QcSummary) -> Result<()> {
     let uns = file
         .create_group("uns")
         .map_err(|e| Error::hdf5("uns/group", e))?;
@@ -223,6 +223,8 @@ fn write_uns(file: &hdf5::File, config: &PipelineConfig, result: &QcResult) -> R
         .map_err(|e| Error::hdf5("uns/kira_scg", e))?;
     set_encoding(&ks, "dict", "0.1.0")?;
 
+    write_string_dataset_scalar(&ks, "tool_version", summary.tool_version)?;
+    write_dataset_scalar(&ks, "threads", summary.threads as u64)?;
     let qc = ks
         .create_group("qc")
         .map_err(|e| Error::hdf5("uns/kira_scg/qc", e))?;
@@ -230,48 +232,51 @@ fn write_uns(file: &hdf5::File, config: &PipelineConfig, result: &QcResult) -> R
     write_dataset_scalar(
         &qc,
         "min_genes_per_cell",
-        config.qc.min_genes_per_cell as i32,
+        summary.thresholds.min_genes_per_cell,
     )?;
-    write_dataset_scalar(&qc, "max_pct_mt", config.qc.max_pct_mt)?;
+    write_dataset_scalar(&qc, "max_pct_mt", summary.thresholds.max_pct_mt)?;
     write_dataset_scalar(
         &qc,
         "min_cells_per_gene",
-        config.qc.min_cells_per_gene as i32,
+        summary.thresholds.min_cells_per_gene,
     )?;
 
-    write_string_dataset_scalar(&qc, "filter_order", result.summary.filter_order.name())?;
+    write_string_dataset_scalar(&qc, "filter_order", summary.filter_order.name())?;
     write_string_dataset_scalar(
         &qc,
         "mitochondrial_annotation",
-        &result.summary.mitochondrial_annotation,
+        &summary.mitochondrial_annotation,
     )?;
 
-    if let Some(norm) = &config.normalization {
+    if let Some(norm) = &summary.normalization {
         let g = ks
             .create_group("normalization")
             .map_err(|e| Error::hdf5("uns/normalization", e))?;
         set_encoding(&g, "dict", "0.1.0")?;
-        write_string_dataset_scalar(&g, "method", "log1p")?;
+        write_string_dataset_scalar(&g, "method", &norm.method)?;
         write_dataset_scalar(&g, "scale_factor", norm.scale_factor)?;
     }
 
-    if let Some(hvg) = &config.hvg {
+    if let Some(hvg) = &summary.hvg {
         let g = ks
             .create_group("hvg")
             .map_err(|e| Error::hdf5("uns/hvg", e))?;
         set_encoding(&g, "dict", "0.1.0")?;
-        write_string_dataset_scalar(&g, "mode", hvg.mode.name())?;
-        write_dataset_scalar(&g, "top_n", hvg.top_n as i32)?;
+        write_string_dataset_scalar(&g, "mode", &hvg.mode)?;
+        write_dataset_scalar(&g, "top_n", hvg.top_n as u64)?;
+        write_dataset_scalar(&g, "bins", hvg.bins as u64)?;
+        write_dataset_scalar(&g, "n_selected", hvg.n_selected as u64)?;
     }
 
-    if let Some(pca) = &config.pca {
+    if let Some(pca) = &summary.pca {
         let g = ks
             .create_group("pca")
             .map_err(|e| Error::hdf5("uns/pca", e))?;
         set_encoding(&g, "dict", "0.1.0")?;
-        write_dataset_scalar(&g, "components", pca.components as i32)?;
-        write_dataset_scalar(&g, "oversample", pca.oversample as i32)?;
-        write_dataset_scalar(&g, "power_iters", pca.power_iters as i32)?;
+        write_dataset_scalar(&g, "components", pca.components as u64)?;
+        write_dataset_scalar(&g, "actual_components", pca.actual_components as u64)?;
+        write_dataset_scalar(&g, "oversample", pca.oversample as u64)?;
+        write_dataset_scalar(&g, "power_iters", pca.power_iters as u64)?;
     }
 
     Ok(())

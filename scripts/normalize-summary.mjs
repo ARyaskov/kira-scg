@@ -29,6 +29,7 @@ if (mode === 'load') {
   }
 } else if (mode === 'qc') {
   data.input_dir = '<INPUT_DIR>';
+  data.threads = "<THREADS>";
   if (data.normalization && typeof data.normalization === 'object') {
     data.normalization.simd = '<SIMD>';
   }

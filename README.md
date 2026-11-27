@@ -60,7 +60,7 @@ Notes:
 - `--filter-order cells-first` evaluates the gene threshold on retained cells. The default, `simultaneous`, evaluates both masks on the input matrix.
 - `--max-mt` uses a fraction from 0 to 1. `--mito-genes` overrides the prefix rule with a file containing one gene identifier or symbol per line. The H5AD column `pct_counts_mt` uses percentages from 0 to 100.
 - `scanpy-seurat` implements the single-batch Seurat flavor of Scanpy 1.11.5. `scanpy` remains an alias for `legacy-dispersion`.
-- HVG is only executed when `--normalize` is enabled.
+- HVG requires `--normalize`. Pass `--no-hvg` to normalize without selecting highly variable genes.
 - With normalization enabled, H5AD stores filtered input counts in `layers["counts"]` and log-normalized expression in `X`.
 - PCA requires HVG; running PCA without normalization/HVG returns an error.
 - `--threads <N>` is supported here too.
