@@ -26,7 +26,7 @@ pub fn export_h5ad(path: &Path, result: &QcResult) -> Result<()> {
     write_atomic(path, |temporary| {
         let file = hdf5::File::create(temporary).map_err(|error| Error::hdf5("open", error))?;
         write_root_attrs(&file, dataset)?;
-        write_matrices(&file, dataset, result.counts.as_deref())?;
+        write_matrices(&file, result)?;
         write_obs(&file, dataset, cell_qc)?;
         write_var(&file, dataset, gene_qc, result.hvg.as_ref())?;
         write_uns(&file, &result.summary)?;
@@ -47,7 +47,10 @@ fn write_root_attrs(file: &hdf5::File, dataset: &Dataset) -> Result<()> {
     Ok(())
 }
 
-fn write_matrices(file: &hdf5::File, dataset: &Dataset, counts: Option<&[f32]>) -> Result<()> {
+fn write_matrices(file: &hdf5::File, result: &QcResult) -> Result<()> {
+    let dataset = &result.dataset;
+    let normalized = result.summary.normalization.is_some();
+    let exact = dataset.integer_counts();
     // Gene-by-cell CSC and cell-by-gene CSR use the same index layout.
     let m = dataset.matrix();
     let indices_i32: Vec<i32> = m
@@ -65,26 +68,33 @@ fn write_matrices(file: &hdf5::File, dataset: &Dataset, counts: Option<&[f32]>) 
     let x = file
         .create_group("X")
         .map_err(|e| Error::hdf5("X/group", e))?;
-    write_csr(&x, shape, &indices_i32, &indptr_i64, &m.values)?;
-    if let Some(counts) = counts {
+    match exact {
+        Some(counts) if !normalized => write_csr(&x, shape, &indices_i32, &indptr_i64, counts)?,
+        _ => write_csr(&x, shape, &indices_i32, &indptr_i64, &m.values)?,
+    }
+    if normalized {
         let layers = file
             .create_group("layers")
-            .map_err(|e| Error::hdf5("layers", e))?;
+            .map_err(|error| Error::hdf5("layers", error))?;
         set_encoding(&layers, "dict", "0.1.0")?;
         let group = layers
             .create_group("counts")
-            .map_err(|e| Error::hdf5("layers/counts", e))?;
-        write_csr(&group, shape, &indices_i32, &indptr_i64, counts)?;
+            .map_err(|error| Error::hdf5("layers/counts", error))?;
+        if let Some(counts) = exact {
+            write_csr(&group, shape, &indices_i32, &indptr_i64, counts)?;
+        } else if let Some(counts) = &result.counts {
+            write_csr(&group, shape, &indices_i32, &indptr_i64, counts)?;
+        }
     }
     Ok(())
 }
 
-fn write_csr(
+fn write_csr<T: hdf5::H5Type>(
     x: &hdf5::Group,
     shape: [i64; 2],
     indices: &[i32],
     indptr: &[i64],
-    values: &[f32],
+    values: &[T],
 ) -> Result<()> {
     if values.len() != indices.len() {
         return Err(Error::invalid("CSR values and indices lengths differ"));

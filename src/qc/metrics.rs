@@ -1,7 +1,7 @@
 use kira_scio::SoaCscMatrix;
 
 use crate::error::{Error, Result};
-use crate::types::Gene;
+use crate::types::{Dataset, Gene};
 
 pub struct CellQC {
     pub n_counts: Vec<f64>,
@@ -15,6 +15,23 @@ pub struct GeneQC {
 
 /// Per-cell `n_counts`, expressed-gene count, and mitochondrial fraction.
 pub fn compute_cell_qc(matrix: &SoaCscMatrix, genes: &[Gene]) -> Result<CellQC> {
+    compute_cell_qc_with(matrix, genes, |i| f64::from(matrix.values[i]))
+}
+
+pub(crate) fn compute_dataset_cell_qc(dataset: &Dataset) -> Result<CellQC> {
+    match dataset.integer_counts() {
+        Some(counts) => {
+            compute_cell_qc_with(dataset.matrix(), dataset.genes(), |i| counts[i] as f64)
+        }
+        None => compute_cell_qc(dataset.matrix(), dataset.genes()),
+    }
+}
+
+fn compute_cell_qc_with(
+    matrix: &SoaCscMatrix,
+    genes: &[Gene],
+    value: impl Fn(usize) -> f64 + Sync,
+) -> Result<CellQC> {
     if matrix.n_genes != genes.len() {
         return Err(Error::invalid("gene metadata length mismatch"));
     }
@@ -27,7 +44,6 @@ pub fn compute_cell_qc(matrix: &SoaCscMatrix, genes: &[Gene]) -> Result<CellQC> 
 
     let col_ptr = &matrix.col_ptr;
     let row_idx = &matrix.row_idx;
-    let values = &matrix.values;
     let mito_flags = mito_flags.as_slice();
 
     let work = |c: usize, out_counts: &mut f64, out_n_genes: &mut u32, out_pct: &mut f32| {
@@ -35,10 +51,9 @@ pub fn compute_cell_qc(matrix: &SoaCscMatrix, genes: &[Gene]) -> Result<CellQC> 
         let end = col_ptr[c + 1];
         let mut sum = 0f64;
         let mut mt_sum = 0f64;
-        for i in start..end {
-            let v = f64::from(values[i]);
+        for (offset, &r) in row_idx[start..end].iter().enumerate() {
+            let v = value(start + offset);
             sum += v;
-            let r = row_idx[i];
             if mito_flags[r] {
                 mt_sum += v;
             }

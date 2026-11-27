@@ -14,6 +14,15 @@ pub fn log_normalize_csc(
     scale_factor: f32,
     threads_enabled: bool,
 ) -> Result<()> {
+    log_normalize_with_counts(matrix, None, scale_factor, threads_enabled)
+}
+
+pub(crate) fn log_normalize_with_counts(
+    matrix: &mut SoaCscMatrix,
+    counts: Option<&[u64]>,
+    scale_factor: f32,
+    threads_enabled: bool,
+) -> Result<()> {
     if !(scale_factor.is_finite() && scale_factor > 0.0) {
         return Err(Error::invalid("scale_factor must be finite and > 0"));
     }
@@ -29,7 +38,11 @@ pub fn log_normalize_csc(
             let columns = build_column_views(values, col_ptr, n_cols);
             columns
                 .into_par_iter()
-                .for_each(|slice| process_column(slice, scale_factor));
+                .enumerate()
+                .for_each(|(cell, slice)| {
+                    let counts = counts.map(|values| &values[col_ptr[cell]..col_ptr[cell + 1]]);
+                    process_column(slice, counts, scale_factor);
+                });
             return Ok(());
         }
     }
@@ -43,23 +56,36 @@ pub fn log_normalize_csc(
     for c in 0..n_cols {
         let start = col_ptr[c];
         let end = col_ptr[c + 1];
-        process_column(&mut values[start..end], scale_factor);
+        process_column(
+            &mut values[start..end],
+            counts.map(|v| &v[start..end]),
+            scale_factor,
+        );
     }
     Ok(())
 }
 
 #[inline]
-fn process_column(slice: &mut [f32], scale_factor: f32) {
+fn process_column(slice: &mut [f32], counts: Option<&[u64]>, scale_factor: f32) {
     if slice.is_empty() {
         return;
     }
-    let total: f64 = slice.iter().map(|&value| f64::from(value)).sum();
+    let total: f64 = match counts {
+        Some(values) => values.iter().map(|&value| value as f64).sum(),
+        None => slice.iter().map(|&value| f64::from(value)).sum(),
+    };
     if total <= 0.0 {
         return;
     }
     let inv = f64::from(scale_factor) / total;
-    for value in slice.iter_mut() {
-        *value = (f64::from(*value) * inv) as f32;
+    if let Some(counts) = counts {
+        for (value, &count) in slice.iter_mut().zip(counts) {
+            *value = (count as f64 * inv) as f32;
+        }
+    } else {
+        for value in slice.iter_mut() {
+            *value = (f64::from(*value) * inv) as f32;
+        }
     }
     simd::log1p_inplace(slice);
 }

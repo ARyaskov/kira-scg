@@ -2,14 +2,19 @@ use std::collections::HashSet;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
-use kira_scio::{SoaCscMatrix, discover, open_maybe_gz_existing};
+use kira_scio::{discover, open_maybe_gz_existing};
 use serde::{Serialize, Serializer};
 
-use crate::types::{Cell, Dataset, Gene, RNA_FEATURE_TYPE, is_mitochondrial};
+use crate::types::{Cell, CscInput, Dataset, Gene, RNA_FEATURE_TYPE, is_mitochondrial};
 use crate::{Error, Result};
 
 #[cfg(feature = "hdf5-io")]
 mod cell_ranger;
+
+enum InputMatrix {
+    Integer(CscInput<u64>),
+    Real(CscInput<f32>),
+}
 
 pub struct DatasetAndSummary {
     pub dataset: Dataset,
@@ -141,7 +146,19 @@ pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
             "matrix dimensions and metadata lengths differ",
         ));
     }
-    let matrix = read_matrix_market_entries(&paths.matrix, lines, &matrix_market, integer)?;
+    let matrix = if integer {
+        InputMatrix::Integer(read_matrix_market_entries(
+            &paths.matrix,
+            lines,
+            &matrix_market,
+        )?)
+    } else {
+        InputMatrix::Real(read_matrix_market_entries(
+            &paths.matrix,
+            lines,
+            &matrix_market,
+        )?)
+    };
     let files = SummaryFiles {
         matrix: paths.matrix,
         features: Some(features),
@@ -209,13 +226,12 @@ fn read_matrix_market_header(
     Err(Error::mtx(path, "missing matrix dimensions"))
 }
 
-fn read_matrix_market_entries(
+fn read_matrix_market_entries<T: std::str::FromStr>(
     path: &Path,
     lines: impl Iterator<Item = std::io::Result<String>>,
     header: &MatrixMarketSummary,
-    integer: bool,
-) -> Result<SoaCscMatrix> {
-    let mut columns = vec![Vec::new(); header.reported_cols];
+) -> Result<CscInput<T>> {
+    let mut columns: Vec<Vec<_>> = (0..header.reported_cols).map(|_| Vec::new()).collect();
     let mut records = 0;
     for line in lines {
         let line = line.map_err(|error| Error::io(path, error))?;
@@ -242,12 +258,7 @@ fn read_matrix_market_entries(
             .filter(|&col| col < header.reported_cols)
             .ok_or_else(invalid)?;
         let text = fields.next().ok_or_else(invalid)?;
-        let value = if integer {
-            text.parse::<u64>().ok().map(|n| n as f32)
-        } else {
-            text.parse::<f32>().ok()
-        }
-        .ok_or_else(invalid)?;
+        let value = text.parse::<T>().map_err(|_| invalid())?;
         if fields.next().is_some() {
             return Err(invalid());
         }
@@ -275,7 +286,7 @@ fn read_matrix_market_entries(
         }
         col_ptr.push(values.len());
     }
-    Ok(SoaCscMatrix {
+    Ok(CscInput {
         n_genes: header.reported_rows,
         n_cells: header.reported_cols,
         col_ptr,
@@ -298,7 +309,7 @@ fn finish(
     input_format: &'static str,
     files: SummaryFiles,
     matrix_market: Option<MatrixMarketSummary>,
-    matrix: SoaCscMatrix,
+    matrix: InputMatrix,
     genes: Vec<Gene>,
     cells: Vec<Cell>,
 ) -> Result<DatasetAndSummary> {
@@ -319,7 +330,10 @@ fn finish(
         return Err(Error::invalid("barcodes must be non-empty and unique"));
     }
 
-    let dataset = Dataset::new(matrix, genes, cells)?;
+    let dataset = match matrix {
+        InputMatrix::Integer(matrix) => Dataset::new_integer(matrix, genes, cells)?,
+        InputMatrix::Real(matrix) => Dataset::new(matrix.into(), genes, cells)?,
+    };
     let non_rna_features = dataset.genes().iter().filter(|gene| !gene.is_rna()).count();
     let summary = Summary {
         input_dir: path.to_string_lossy().into_owned(),

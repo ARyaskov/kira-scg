@@ -8,9 +8,11 @@ use serde::Serialize;
 use crate::error::{Error, Result};
 use crate::filter::{FilterConfig, FilterOrder, build_cell_mask, build_gene_mask, filter_dataset};
 use crate::hvg::{HVGMode, HVGResult, run_hvg};
-use crate::normalize::{NormalizeConfig, log_normalize_csc};
+use crate::normalize::{NormalizeConfig, log_normalize_with_counts};
 use crate::pca::{PCAConfig, PCAResult, run_pca};
-use crate::qc::{CellQC, GeneQC, compute_cell_qc, compute_gene_qc, compute_gene_qc_for_cells};
+use crate::qc::{
+    CellQC, GeneQC, compute_dataset_cell_qc, compute_gene_qc, compute_gene_qc_for_cells,
+};
 use crate::simd;
 use crate::types::Dataset;
 
@@ -255,7 +257,7 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
     };
 
     let t_qc = Instant::now();
-    let pre_cell_qc = compute_cell_qc(dataset.matrix(), dataset.genes())?;
+    let pre_cell_qc = compute_dataset_cell_qc(&dataset)?;
     let keep_cell = build_cell_mask(&pre_cell_qc, &cfg);
     let gene_cell_mask = match plan.filter_order {
         FilterOrder::Simultaneous => None,
@@ -292,11 +294,12 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
     );
 
     let t_qc_post = Instant::now();
-    let cell_qc = compute_cell_qc(dataset.matrix(), dataset.genes())?;
+    let cell_qc = compute_dataset_cell_qc(&dataset)?;
     let gene_qc = compute_gene_qc(dataset.matrix())?;
     log_step("qc-post", t_qc_post, "");
 
-    let counts = plan.normalization.map(|_| dataset.matrix().values.clone());
+    let counts = (plan.normalization.is_some() && dataset.integer_counts().is_none())
+        .then(|| dataset.matrix().values.clone());
     let normalization = if let Some(cfg) = plan.normalization {
         let t_norm = Instant::now();
         let out = run_normalization(&mut dataset, cfg, threads > 1)?;
@@ -406,7 +409,8 @@ pub fn run_normalization(
     cfg: NormalizeConfig,
     threads_enabled: bool,
 ) -> Result<Option<NormalizationSummary>> {
-    log_normalize_csc(dataset.matrix_mut(), cfg.scale_factor, threads_enabled)?;
+    let (matrix, counts) = dataset.normalization_input();
+    log_normalize_with_counts(matrix, counts, cfg.scale_factor, threads_enabled)?;
     Ok(Some(NormalizationSummary {
         method: "log1p".to_string(),
         scale_factor: cfg.scale_factor,

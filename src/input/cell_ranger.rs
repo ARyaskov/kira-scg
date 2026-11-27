@@ -3,10 +3,10 @@ use std::path::Path;
 use hdf5::types::{FixedAscii, FixedUnicode, TypeDescriptor, VarLenAscii, VarLenUnicode};
 use hdf5::{Dataset, Group, H5Type};
 
-use crate::types::Cell;
-use crate::{Error, Matrix, Result};
+use crate::types::{Cell, CscInput};
+use crate::{Error, Result};
 
-use super::{DatasetAndSummary, SummaryFiles, finish, make_gene};
+use super::{DatasetAndSummary, InputMatrix, SummaryFiles, finish, make_gene};
 
 pub(super) fn load(path: &Path) -> Result<DatasetAndSummary> {
     let file = hdf5::File::open(path).map_err(|error| Error::hdf5("10x/open", error))?;
@@ -22,24 +22,56 @@ pub(super) fn load(path: &Path) -> Result<DatasetAndSummary> {
             "10x HDF5 matrix/shape must have two dimensions",
         ));
     };
-    let matrix = Matrix {
-        n_genes: to_usize(*n_genes)?,
-        n_cells: to_usize(*n_cells)?,
-        col_ptr: read_vector::<i64>(&group, "indptr")?
-            .into_iter()
-            .map(to_usize)
-            .collect::<Result<_>>()?,
-        row_idx: read_vector::<i64>(&group, "indices")?
-            .into_iter()
-            .map(to_usize)
-            .collect::<Result<_>>()?,
-        values: read_vector::<f32>(&group, "data")?,
+    let n_genes = to_usize(*n_genes)?;
+    let n_cells = to_usize(*n_cells)?;
+    let col_ptr = read_vector::<i64>(&group, "indptr")?
+        .into_iter()
+        .map(to_usize)
+        .collect::<Result<_>>()?;
+    let row_idx = read_vector::<i64>(&group, "indices")?
+        .into_iter()
+        .map(to_usize)
+        .collect::<Result<_>>()?;
+    let data = vector(&group, "data")?;
+    let dtype = data
+        .dtype()
+        .and_then(|dtype| dtype.to_descriptor())
+        .map_err(|error| Error::hdf5("10x/data-type", error))?;
+    let matrix = match dtype {
+        TypeDescriptor::Integer(_) | TypeDescriptor::Unsigned(_) => {
+            let values = if matches!(dtype, TypeDescriptor::Integer(_)) {
+                read_data::<i64>(&data)?
+                    .into_iter()
+                    .map(|value| {
+                        u64::try_from(value)
+                            .map_err(|_| Error::invalid("10x counts must be non-negative"))
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                read_data::<u64>(&data)?
+            };
+            InputMatrix::Integer(CscInput {
+                n_genes,
+                n_cells,
+                col_ptr,
+                row_idx,
+                values,
+            })
+        }
+        TypeDescriptor::Float(_) => InputMatrix::Real(CscInput {
+            n_genes,
+            n_cells,
+            col_ptr,
+            row_idx,
+            values: read_data::<f32>(&data)?,
+        }),
+        _ => return Err(Error::invalid("10x HDF5 data must contain numeric counts")),
     };
 
     let ids = read_strings(&features, "id")?;
     let names = read_strings(&features, "name")?;
     let kinds = read_strings(&features, "feature_type")?;
-    if ids.len() != matrix.n_genes || names.len() != ids.len() || kinds.len() != ids.len() {
+    if ids.len() != n_genes || names.len() != ids.len() || kinds.len() != ids.len() {
         return Err(Error::invalid(
             "10x HDF5 feature annotations do not match the matrix",
         ));
@@ -83,6 +115,11 @@ fn read_vector<T: H5Type>(group: &Group, name: &str) -> Result<Vec<T>> {
     vector(group, name)?
         .read_raw()
         .map_err(|error| Error::hdf5("10x/read", format!("{name}: {error}")))
+}
+
+fn read_data<T: H5Type>(data: &Dataset) -> Result<Vec<T>> {
+    data.read_raw()
+        .map_err(|error| Error::hdf5("10x/data", error))
 }
 
 fn read_strings(group: &Group, name: &str) -> Result<Vec<String>> {

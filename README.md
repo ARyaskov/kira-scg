@@ -70,7 +70,7 @@ Notes:
 
 ## Runtime notes
 - Set `KIRA_STATS=1` to print per-stage timings.
-- Matrix is stored internally as gene-by-cell CSC (`usize` indices, `f32` values). Duplicate coordinates are summed and explicit zeros are removed.
+- Matrix is stored internally as gene-by-cell CSC (`usize` indices, `f32` values). Duplicate coordinates are summed and explicit zeros are removed. Integer inputs retain exact counts for export and use floating-point expression for downstream analysis.
 - Load summary reports discovered matrix/features/barcodes paths.
 
 ## Visual Validation (Golden Checks)

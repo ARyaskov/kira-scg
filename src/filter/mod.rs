@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::qc::{CellQC, GeneQC};
-use crate::types::Dataset;
+use crate::types::{Dataset, DatasetParts};
 
 #[derive(Debug, Clone, Copy)]
 pub struct FilterConfig {
@@ -56,7 +56,12 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
     if keep_gene.iter().all(|&keep| keep) && keep_cell.iter().all(|&keep| keep) {
         return Ok(dataset);
     }
-    let (matrix, genes, cells) = dataset.into_parts();
+    let DatasetParts {
+        matrix,
+        genes,
+        cells,
+        integer_counts,
+    } = dataset.into_parts();
     let mut new_n_genes = 0;
     let gene_map: Vec<_> = keep_gene
         .iter()
@@ -127,6 +132,20 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
     #[cfg(not(feature = "threads"))]
     windows.into_iter().for_each(fill);
 
+    let integer_counts = integer_counts.map(|mut counts| {
+        let mut next = 0;
+        // Selected positions retain their original order, so compaction can reuse the buffer.
+        for &cell in &old_cells {
+            for pos in matrix.col_ptr[cell]..matrix.col_ptr[cell + 1] {
+                if gene_map[matrix.row_idx[pos]].is_some() {
+                    counts[next] = counts[pos];
+                    next += 1;
+                }
+            }
+        }
+        counts.truncate(next);
+        counts
+    });
     let matrix = SoaCscMatrix {
         n_cells: old_cells.len(),
         n_genes: new_n_genes,
@@ -144,5 +163,5 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
         .zip(keep_cell)
         .filter_map(|(cell, &keep)| keep.then_some(cell))
         .collect();
-    Ok(Dataset::from_filtered(matrix, genes, cells))
+    Ok(Dataset::from_filtered(matrix, genes, cells, integer_counts))
 }

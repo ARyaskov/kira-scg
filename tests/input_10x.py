@@ -29,7 +29,7 @@ def main(binary):
         with gzip.open(mex / "sample_matrix.mtx.gz", "wt") as stream:
             stream.write(
                 "%%MatrixMarket matrix coordinate integer general\n"
-                "3 2 5\n1 1 2\n2 1 3\n3 1 90\n2 2 4\n3 2 70\n"
+                "3 2 6\n1 1 2\n2 1 16777216\n2 1 1\n3 1 90\n2 2 4\n3 2 70\n"
             )
 
         h5 = root / "filtered_feature_bc_matrix.h5"
@@ -37,9 +37,9 @@ def main(binary):
             matrix = file.create_group("matrix")
             for key, value in {
                 "shape": [3, 2],
-                "data": [2, 3, 90, 4, 70],
-                "indices": [0, 1, 2, 1, 2],
-                "indptr": [0, 3, 5],
+                "data": [2, 16777216, 1, 90, 4, 70],
+                "indices": [0, 1, 1, 2, 1, 2],
+                "indptr": [0, 4, 6],
             }.items():
                 matrix.create_dataset(key, data=np.array(value, dtype=np.uint32), compression="gzip")
             matrix["barcodes"] = np.asarray(barcodes, dtype="S18")
@@ -57,7 +57,7 @@ def main(binary):
         assert b"would replace an input file" in unsafe_output.stderr
         assert h5.read_bytes() == original
 
-        expected = np.array([[2, 3], [0, 4]])
+        expected = np.array([[2, 16777217], [0, 4]])
         for label, source in (("10x-mex", mex), ("10x-hdf5", h5)):
             report = root / f"{label}.json"
             subprocess.run([binary, "load", "--input", source, "--out", report], check=True)
@@ -80,12 +80,26 @@ def main(binary):
             assert data.var_names.tolist() == list(ids[:2])
             assert data.var["feature_type"].tolist() == list(modalities[:2])
             np.testing.assert_array_equal(data.layers["counts"].toarray(), expected)
-            np.testing.assert_allclose(data.obs["pct_counts_mt"], [40, 0])
+            assert data.layers["counts"].dtype.kind in "iu"
+            np.testing.assert_array_equal(data.obs["total_counts"], expected.sum(axis=1))
+            np.testing.assert_allclose(data.obs["pct_counts_mt"], [200 / 16777219, 0])
             np.testing.assert_allclose(
                 data.X.toarray(),
                 np.log1p(expected * (10000 / expected.sum(axis=1, keepdims=True))),
                 rtol=1e-6,
             )
+            raw = root / f"{label}-raw.h5ad"
+            subprocess.run(
+                [
+                    binary, "qc", "--input", source, "--out", report,
+                    "--min-genes", "1", "--min-cells", "1", "--max-mt", "0.5",
+                    "--export-h5ad", raw,
+                ],
+                check=True,
+            )
+            unnormalized = anndata.read_h5ad(raw)
+            assert unnormalized.X.dtype.kind in "iu"
+            np.testing.assert_array_equal(unnormalized.X.toarray(), expected)
 
 
 if __name__ == "__main__":
