@@ -12,7 +12,7 @@ It currently covers:
 - optional AnnData `.h5ad` export
 
 ## Requirements
-- Rust toolchain with `rustc >= 1.95`
+- Rust toolchain with `rustc >= 1.100`
 - HDF5/OpenBLAS system prerequisites depending on platform
 
 ## Input
