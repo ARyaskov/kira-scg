@@ -60,6 +60,12 @@ fn main() -> Result<()> {
                 }
                 check_distinct_outputs(&out, path)?;
             }
+            if let Some(mito) = &mito_genes {
+                check_input_output(mito, &out)?;
+                if let Some(path) = &export_h5ad_path {
+                    check_input_output(mito, path)?;
+                }
+            }
             let hvg_mode =
                 hvg_mode.or_else(|| (normalize && !no_hvg).then_some(HvgModeCli::LegacyDispersion));
             let plan = PipelinePlan {
