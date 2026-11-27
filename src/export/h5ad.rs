@@ -5,6 +5,7 @@ use hdf5::types::VarLenUnicode;
 
 use crate::error::{Error, Result};
 use crate::hvg::{HVGMode, HVGResult};
+use crate::output::write_atomic;
 use crate::pca::PCAResult;
 use crate::pipeline::{PipelineConfig, QcResult};
 use crate::qc::CellQC;
@@ -28,18 +29,18 @@ pub fn export_h5ad(path: &Path, result: &QcResult, config: &PipelineConfig) -> R
         return Err(Error::invalid("gene QC length mismatch"));
     }
 
-    let file = hdf5::File::create(path).map_err(|e| Error::hdf5("open", e))?;
-
-    write_root_attrs(&file, dataset)?;
-    write_matrices(&file, dataset, result.counts.as_deref())?;
-    write_obs(&file, dataset, cell_qc)?;
-    write_var(&file, dataset, result.hvg.as_ref())?;
-    if let Some(pca) = &result.pca {
-        write_obsm(&file, dataset, pca)?;
-    }
-    write_uns(&file, config)?;
-
-    Ok(())
+    write_atomic(path, |temporary| {
+        let file = hdf5::File::create(temporary).map_err(|error| Error::hdf5("open", error))?;
+        write_root_attrs(&file, dataset)?;
+        write_matrices(&file, dataset, result.counts.as_deref())?;
+        write_obs(&file, dataset, cell_qc)?;
+        write_var(&file, dataset, result.hvg.as_ref())?;
+        if let Some(pca) = &result.pca {
+            write_obsm(&file, dataset, pca)?;
+        }
+        write_uns(&file, config)?;
+        file.close().map_err(|error| Error::hdf5("close", error))
+    })
 }
 
 fn write_root_attrs(file: &hdf5::File, dataset: &Dataset) -> Result<()> {
@@ -75,7 +76,7 @@ fn write_matrices(file: &hdf5::File, dataset: &Dataset, counts: Option<&[f32]>) 
         let layers = file
             .create_group("layers")
             .map_err(|e| Error::hdf5("layers", e))?;
-        set_group_encoding(&layers, "dict", "0.1.0")?;
+        set_encoding(&layers, "dict", "0.1.0")?;
         let group = layers
             .create_group("counts")
             .map_err(|e| Error::hdf5("layers/counts", e))?;
@@ -125,7 +126,7 @@ fn write_obs(file: &hdf5::File, dataset: &Dataset, cell_qc: &CellQC) -> Result<(
 
     let obs_columns = checked_strings(["n_counts", "n_genes", "pct_mt"].iter().copied())?;
     write_group_attr_strings(&obs, "column-order", &obs_columns)?;
-    set_group_encoding(&obs, "dataframe", "0.2.0")?;
+    set_encoding(&obs, "dataframe", "0.2.0")?;
     Ok(())
 }
 
@@ -175,7 +176,7 @@ fn write_var(file: &hdf5::File, dataset: &Dataset, hvg: Option<&HVGResult>) -> R
             .copied(),
         )?;
         write_group_attr_strings(&var, "column-order", &var_columns)?;
-        set_group_encoding(&var, "dataframe", "0.2.0")?;
+        set_encoding(&var, "dataframe", "0.2.0")?;
         return Ok(());
     };
 
@@ -196,7 +197,7 @@ fn write_var(file: &hdf5::File, dataset: &Dataset, hvg: Option<&HVGResult>) -> R
         .copied(),
     )?;
     write_group_attr_strings(&var, "column-order", &var_columns)?;
-    set_group_encoding(&var, "dataframe", "0.2.0")?;
+    set_encoding(&var, "dataframe", "0.2.0")?;
     Ok(())
 }
 
@@ -204,7 +205,7 @@ fn write_obsm(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<(
     let obsm = file
         .create_group("obsm")
         .map_err(|e| Error::hdf5("obsm/group", e))?;
-    set_group_encoding(&obsm, "dict", "0.1.0")?;
+    set_encoding(&obsm, "dict", "0.1.0")?;
     let n_cells = dataset.cells.len();
     let n_components = pca.explained_variance.len();
     let expected_len = n_cells
@@ -219,28 +220,31 @@ fn write_obsm(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<(
     }
     let view = ndarray::ArrayView2::from_shape((n_cells, n_components), &pca.scores)
         .map_err(|e| Error::hdf5("obsm/X_pca:reshape", e))?;
-    obsm.new_dataset::<f32>()
+    let scores = obsm
+        .new_dataset::<f32>()
         .shape([n_cells, n_components])
         .create("X_pca")
-        .map_err(|e| Error::hdf5("obsm/X_pca", e))?
+        .map_err(|e| Error::hdf5("obsm/X_pca", e))?;
+    scores
         .write(view)
         .map_err(|e| Error::hdf5("obsm/X_pca:write", e))?;
-    Ok(())
+    set_encoding(&scores, "array", "0.2.0")
 }
 
 fn write_uns(file: &hdf5::File, config: &PipelineConfig) -> Result<()> {
     let uns = file
         .create_group("uns")
         .map_err(|e| Error::hdf5("uns/group", e))?;
-    set_group_encoding(&uns, "dict", "0.1.0")?;
+    set_encoding(&uns, "dict", "0.1.0")?;
     let ks = uns
         .create_group("kira_scg")
         .map_err(|e| Error::hdf5("uns/kira_scg", e))?;
-    set_group_encoding(&ks, "dict", "0.1.0")?;
+    set_encoding(&ks, "dict", "0.1.0")?;
 
     let qc = ks
         .create_group("qc")
         .map_err(|e| Error::hdf5("uns/kira_scg/qc", e))?;
+    set_encoding(&qc, "dict", "0.1.0")?;
     write_dataset_scalar(
         &qc,
         "min_genes_per_cell",
@@ -257,6 +261,7 @@ fn write_uns(file: &hdf5::File, config: &PipelineConfig) -> Result<()> {
         let g = ks
             .create_group("normalization")
             .map_err(|e| Error::hdf5("uns/normalization", e))?;
+        set_encoding(&g, "dict", "0.1.0")?;
         write_string_dataset_scalar(&g, "method", "log1p")?;
         write_dataset_scalar(&g, "scale_factor", norm.scale_factor)?;
     }
@@ -265,6 +270,7 @@ fn write_uns(file: &hdf5::File, config: &PipelineConfig) -> Result<()> {
         let g = ks
             .create_group("hvg")
             .map_err(|e| Error::hdf5("uns/hvg", e))?;
+        set_encoding(&g, "dict", "0.1.0")?;
         let mode = match hvg.mode {
             HVGMode::Scanpy => "scanpy",
             HVGMode::Kira => "kira",
@@ -277,6 +283,7 @@ fn write_uns(file: &hdf5::File, config: &PipelineConfig) -> Result<()> {
         let g = ks
             .create_group("pca")
             .map_err(|e| Error::hdf5("uns/pca", e))?;
+        set_encoding(&g, "dict", "0.1.0")?;
         write_dataset_scalar(&g, "components", pca.components as i32)?;
         write_dataset_scalar(&g, "oversample", pca.oversample as i32)?;
         write_dataset_scalar(&g, "power_iters", pca.power_iters as i32)?;
@@ -288,48 +295,48 @@ fn write_uns(file: &hdf5::File, config: &PipelineConfig) -> Result<()> {
 // ---------- helpers ----------
 
 fn write_dataset<T: hdf5::H5Type>(group: &hdf5::Group, name: &str, values: &[T]) -> Result<()> {
-    group
+    let ds = group
         .new_dataset::<T>()
         .shape(values.len())
         .create(name)
-        .map_err(|e| Error::hdf5("dataset:create", e))?
-        .write(values)
+        .map_err(|e| Error::hdf5("dataset:create", e))?;
+    ds.write(values)
         .map_err(|e| Error::hdf5("dataset:write", e))?;
-    Ok(())
+    set_encoding(&ds, "array", "0.2.0")
 }
 
 fn write_dataset_scalar<T: hdf5::H5Type>(group: &hdf5::Group, name: &str, value: T) -> Result<()> {
-    group
+    let ds = group
         .new_dataset::<T>()
         .shape(())
         .create(name)
-        .map_err(|e| Error::hdf5("dataset_scalar:create", e))?
-        .write_scalar(&value)
+        .map_err(|e| Error::hdf5("dataset_scalar:create", e))?;
+    ds.write_scalar(&value)
         .map_err(|e| Error::hdf5("dataset_scalar:write", e))?;
-    Ok(())
+    set_encoding(&ds, "numeric-scalar", "0.2.0")
 }
 
 fn write_string_dataset_scalar(group: &hdf5::Group, name: &str, value: &str) -> Result<()> {
     let v = checked_string(value)?;
-    group
+    let ds = group
         .new_dataset::<VarLenUnicode>()
         .shape(())
         .create(name)
-        .map_err(|e| Error::hdf5("str_scalar:create", e))?
-        .write_scalar(&v)
+        .map_err(|e| Error::hdf5("str_scalar:create", e))?;
+    ds.write_scalar(&v)
         .map_err(|e| Error::hdf5("str_scalar:write", e))?;
-    Ok(())
+    set_encoding(&ds, "string", "0.2.0")
 }
 
 fn write_string_vec(group: &hdf5::Group, name: &str, values: &[VarLenUnicode]) -> Result<()> {
-    group
+    let ds = group
         .new_dataset::<VarLenUnicode>()
         .shape([values.len()])
         .create(name)
-        .map_err(|e| Error::hdf5("str_vec:create", e))?
-        .write(values)
+        .map_err(|e| Error::hdf5("str_vec:create", e))?;
+    ds.write(values)
         .map_err(|e| Error::hdf5("str_vec:write", e))?;
-    Ok(())
+    set_encoding(&ds, "string-array", "0.2.0")
 }
 
 fn write_attr_string(file: &hdf5::File, name: &str, value: &str) -> Result<()> {
@@ -351,13 +358,13 @@ fn write_attr_scalar<T: hdf5::H5Type>(file: &hdf5::File, name: &str, value: T) -
     Ok(())
 }
 
-fn set_group_encoding(group: &hdf5::Group, enc_type: &str, enc_ver: &str) -> Result<()> {
+fn set_encoding(group: &hdf5::Location, enc_type: &str, enc_ver: &str) -> Result<()> {
     write_group_attr_string(group, "encoding-type", enc_type)?;
     write_group_attr_string(group, "encoding-version", enc_ver)?;
     Ok(())
 }
 
-fn write_group_attr_string(group: &hdf5::Group, name: &str, value: &str) -> Result<()> {
+fn write_group_attr_string(group: &hdf5::Location, name: &str, value: &str) -> Result<()> {
     let v = checked_string(value)?;
     group
         .new_attr::<VarLenUnicode>()

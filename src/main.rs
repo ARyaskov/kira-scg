@@ -9,6 +9,7 @@ use kira_scg::export::export_h5ad;
 use kira_scg::filter::FilterConfig;
 use kira_scg::hvg::HVGMode;
 use kira_scg::normalize::NormalizeConfig;
+use kira_scg::output::{check_distinct_outputs, write_atomic};
 use kira_scg::pca::PCAConfig;
 use kira_scg::pipeline::{
     ExportSummary, HvgConfig, PipelineConfig, QcRequest, load_10x_dir, log_step, run_qc_and_filter,
@@ -46,6 +47,9 @@ fn main() -> Result<()> {
             threads,
         } => {
             configure_threads(threads)?;
+            if let Some(path) = &export_h5ad_path {
+                check_distinct_outputs(&out, path)?;
+            }
             let threads_enabled = cfg!(feature = "threads");
 
             let cfg = FilterConfig {
@@ -107,10 +111,12 @@ fn main() -> Result<()> {
 }
 
 fn write_summary<T: serde::Serialize>(out: &std::path::Path, value: &T) -> Result<()> {
-    let file = File::create(out).map_err(|e| Error::io(out, e))?;
-    serde_json::to_writer_pretty(file, value)
-        .map_err(|e| Error::invalid(format!("JSON write error: {e}")))?;
-    Ok(())
+    write_atomic(out, |temporary| {
+        let file = File::create(temporary).map_err(|error| Error::io(out, error))?;
+        serde_json::to_writer_pretty(&file, value)
+            .map_err(|error| Error::invalid(format!("JSON write error: {error}")))?;
+        file.sync_all().map_err(|error| Error::io(out, error))
+    })
 }
 
 fn configure_threads(threads: Option<usize>) -> Result<()> {

@@ -1,0 +1,59 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::mem::DropGuard;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::{Error, Result};
+
+pub fn check_distinct_outputs(first: &Path, second: &Path) -> Result<()> {
+    if resolved_path(first)? == resolved_path(second)? {
+        return Err(Error::invalid("JSON and H5AD output paths must differ"));
+    }
+    Ok(())
+}
+
+fn resolved_path(path: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let (parent, name) = path_parts(path)?;
+            Ok(fs::canonicalize(parent)
+                .map_err(|error| Error::io(parent, error))?
+                .join(name))
+        }
+        Err(error) => Err(Error::io(path, error)),
+    }
+}
+
+fn path_parts(path: &Path) -> Result<(&Path, &std::ffi::OsStr)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::invalid("output path must name a file"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok((parent, name))
+}
+
+/// Build a complete file next to its destination before replacing the previous file.
+pub fn write_atomic(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (parent, _) = path_parts(path)?;
+    let scratch = loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scratch = parent.join(format!(".kira-scg-{}-{number}.tmp", std::process::id()));
+        match fs::create_dir(&scratch) {
+            Ok(()) => break scratch,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(Error::io(&scratch, error)),
+        }
+    };
+    let scratch = DropGuard::new(scratch, |path| {
+        let _ = fs::remove_dir_all(path);
+    });
+    let temporary = scratch.join("output");
+    write(&temporary)?;
+    fs::rename(&temporary, path).map_err(|error| Error::io(path, error))
+}
