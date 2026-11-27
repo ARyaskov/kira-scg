@@ -22,7 +22,7 @@ pub use crate::input::{
 
 pub struct QcResult {
     pub dataset: Dataset,
-    /// Filtered input counts aligned to the dataset CSC indices after normalization.
+    /// Filtered real-valued counts retained after normalization. Integer counts live in the dataset.
     pub counts: Option<Vec<f32>>,
     pub cell_qc: CellQC,
     pub gene_qc: GeneQC,
@@ -113,6 +113,8 @@ pub struct PipelinePlan {
     pub mito_genes: Option<MitoAnnotation>,
     pub threads: Option<usize>,
     pub normalization: Option<NormalizeConfig>,
+    /// Keep counts after normalization for export or other consumers.
+    pub retain_counts: bool,
     pub hvg: Option<HvgConfig>,
     pub pca: Option<PCAConfig>,
 }
@@ -298,11 +300,15 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
     let gene_qc = compute_gene_qc(dataset.matrix())?;
     log_step("qc-post", t_qc_post, "");
 
-    let counts = (plan.normalization.is_some() && dataset.integer_counts().is_none())
-        .then(|| dataset.matrix().values.clone());
+    let counts =
+        (plan.retain_counts && plan.normalization.is_some() && dataset.integer_counts().is_none())
+            .then(|| dataset.matrix().values.clone());
     let normalization = if let Some(cfg) = plan.normalization {
         let t_norm = Instant::now();
         let out = run_normalization(&mut dataset, cfg, threads > 1)?;
+        if !plan.retain_counts {
+            dataset.discard_integer_counts();
+        }
         log_step(
             "normalize",
             t_norm,

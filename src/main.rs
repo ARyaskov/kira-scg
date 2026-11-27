@@ -81,6 +81,7 @@ fn main() -> Result<()> {
                     .transpose()?,
                 threads,
                 normalization: normalize.then_some(NormalizeConfig { scale_factor }),
+                retain_counts: export_h5ad_path.is_some(),
                 hvg: hvg_mode.map(|mode| HvgConfig {
                     mode: match mode {
                         HvgModeCli::LegacyDispersion => HVGMode::LegacyDispersion,

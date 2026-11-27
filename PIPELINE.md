@@ -34,7 +34,11 @@ With `KIRA_STATS=1`, stage timings go to stderr.
    zero to one.
 4. **Normalize.** Optionally scale each cell's counts to `--scale-factor` and
    apply natural-log `log1p`. An empty cell remains zero. The result retains the
-   filtered counts as a separate value buffer aligned to the same CSC indices.
+   filtered counts when requested in the plan, aligned to the same CSC indices.
+   The CLI requests retention for H5AD export. JSON-only normalization skips
+   the real-valued counts copy and releases integer counts after using them.
+   Integer inputs preserve exact values for H5AD independently of the
+   floating-point expression matrix.
 5. **Select highly variable genes.** Normalization enables HVG by default.
    `--no-hvg` disables it. `legacy-dispersion` (also accepted as `scanpy`) bins
    genes by log mean and standardizes dispersions in log-normalized data.

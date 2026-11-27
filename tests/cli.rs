@@ -130,6 +130,7 @@ fn h5ad_api_rejects_unaligned_annotations_before_writing() {
         normalization: Some(NormalizeConfig {
             scale_factor: 10000.0,
         }),
+        retain_counts: true,
         hvg: Some(HvgConfig {
             mode: HVGMode::LegacyDispersion,
             top_n: 2,
@@ -169,4 +170,66 @@ fn h5ad_api_rejects_unaligned_annotations_before_writing() {
             .contains("PCA scores")
     );
     assert_eq!(fs::read(&output).unwrap(), b"original");
+}
+
+#[test]
+fn normalization_retains_counts_only_when_requested() {
+    use kira_scg::filter::FilterConfig;
+    use kira_scg::normalize::NormalizeConfig;
+    use kira_scg::pipeline::{PipelinePlan, run};
+    use kira_scg::types::Dataset;
+
+    let load = |integer: bool| {
+        let dataset = kira_scg::input::load(&fixture()).unwrap().dataset;
+        if integer {
+            dataset
+        } else {
+            Dataset::new(
+                dataset.matrix().clone(),
+                dataset.genes().to_vec(),
+                dataset.cells().to_vec(),
+            )
+            .unwrap()
+        }
+    };
+    let mut plan = PipelinePlan {
+        qc: FilterConfig {
+            min_genes_per_cell: 1,
+            min_cells_per_gene: 1,
+            max_pct_mt: 1.0,
+        },
+        filter_order: Default::default(),
+        mito_genes: None,
+        threads: None,
+        normalization: Some(NormalizeConfig {
+            scale_factor: 10000.0,
+        }),
+        retain_counts: false,
+        hvg: None,
+        pca: None,
+    };
+    for integer in [false, true] {
+        plan.retain_counts = false;
+        let summary_only = run(load(integer), &plan).unwrap();
+        assert!(summary_only.counts.is_none());
+        assert!(summary_only.dataset.integer_counts().is_none());
+
+        plan.retain_counts = true;
+        let retained = run(load(integer), &plan).unwrap();
+        assert_eq!(retained.dataset.integer_counts().is_some(), integer);
+        assert_eq!(retained.counts.is_some(), !integer);
+        assert_eq!(
+            summary_only.dataset.matrix().values,
+            retained.dataset.matrix().values
+        );
+
+        #[cfg(feature = "hdf5-io")]
+        {
+            let scratch = scratch();
+            let output = scratch.join("output.h5ad");
+            let error = kira_scg::export::export_h5ad(&output, &summary_only).unwrap_err();
+            assert!(error.to_string().contains("requires retained counts"));
+            assert!(!output.exists());
+        }
+    }
 }

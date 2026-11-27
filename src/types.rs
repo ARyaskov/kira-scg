@@ -110,6 +110,10 @@ impl Dataset {
         self.integer_counts.as_deref()
     }
 
+    pub(crate) fn discard_integer_counts(&mut self) {
+        self.integer_counts = None;
+    }
+
     pub fn matrix(&self) -> &SoaCscMatrix {
         &self.matrix
     }
