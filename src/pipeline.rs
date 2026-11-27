@@ -6,9 +6,7 @@ use kira_scio::{Reader, discover as discover_mtx_dataset};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
-use crate::filter::{
-    FilterConfig, build_cell_mask, build_gene_mask, build_index_map, filter_dataset,
-};
+use crate::filter::{FilterConfig, build_cell_mask, build_gene_mask, filter_dataset};
 use crate::hvg::{HVGMode, HVGResult, run_hvg};
 use crate::normalize::{NormalizeConfig, log_normalize_csc};
 use crate::pca::{PCAConfig, PCAResult, run_pca};
@@ -208,15 +206,7 @@ pub fn load_10x_dir(input_dir: &Path) -> Result<DatasetAndSummary> {
         })
         .collect();
 
-    let dataset = Dataset {
-        matrix,
-        genes,
-        cells,
-    };
-    dataset
-        .matrix
-        .validate()
-        .map_err(|e| Error::invalid(format!("kira-scio matrix invalid: {e}")))?;
+    let dataset = Dataset::new(matrix, genes, cells)?;
 
     let summary = Summary {
         input_dir: input_dir.to_string_lossy().into_owned(),
@@ -233,8 +223,8 @@ pub fn load_10x_dir(input_dir: &Path) -> Result<DatasetAndSummary> {
             reported_cols: n_cols,
             reported_nnz: nnz,
         },
-        duplicates_handling: "none".to_string(),
-        col_sorted: false,
+        duplicates_handling: "sum".to_string(),
+        col_sorted: true,
     };
 
     Ok(DatasetAndSummary { dataset, summary })
@@ -286,24 +276,14 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
     };
 
     let t_qc = Instant::now();
-    let pre_cell_qc = compute_cell_qc(&loaded.dataset.matrix, &loaded.dataset.genes)?;
-    let pre_gene_qc = compute_gene_qc(&loaded.dataset.matrix)?;
+    let pre_cell_qc = compute_cell_qc(loaded.dataset.matrix(), loaded.dataset.genes())?;
+    let pre_gene_qc = compute_gene_qc(loaded.dataset.matrix())?;
     log_step("qc-pre", t_qc, "");
 
     let t_filter = Instant::now();
     let keep_cell = build_cell_mask(&pre_cell_qc, &cfg);
     let keep_gene = build_gene_mask(&pre_gene_qc, &cfg);
-    let (cell_map, new_n_cells) = build_index_map(&keep_cell);
-    let (gene_map, new_n_genes) = build_index_map(&keep_gene);
-    let mut dataset = filter_dataset(
-        loaded.dataset,
-        &keep_gene,
-        &keep_cell,
-        &gene_map,
-        &cell_map,
-        new_n_genes,
-        new_n_cells,
-    )?;
+    let mut dataset = filter_dataset(loaded.dataset, &keep_gene, &keep_cell)?;
     log_step(
         "filter",
         t_filter,
@@ -316,11 +296,11 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
     );
 
     let t_qc_post = Instant::now();
-    let cell_qc = compute_cell_qc(&dataset.matrix, &dataset.genes)?;
-    let gene_qc = compute_gene_qc(&dataset.matrix)?;
+    let cell_qc = compute_cell_qc(dataset.matrix(), dataset.genes())?;
+    let gene_qc = compute_gene_qc(dataset.matrix())?;
     log_step("qc-post", t_qc_post, "");
 
-    let counts = normalize.map(|_| dataset.matrix.values.clone());
+    let counts = normalize.map(|_| dataset.matrix().values.clone());
     let normalization = if let Some(cfg) = normalize {
         let t_norm = Instant::now();
         let out = run_normalization(&mut dataset, cfg, threads_enabled)?;
@@ -341,7 +321,7 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
             return Err(Error::invalid("HVG requires normalization"));
         }
         let t_hvg = Instant::now();
-        let hvg = run_hvg(&dataset.matrix, mode, hvg_top, hvg_bins)?;
+        let hvg = run_hvg(dataset.matrix(), mode, hvg_top, hvg_bins)?;
         let n_selected = hvg.highly_variable.iter().filter(|&&v| v).count();
         log_step(
             "hvg",
@@ -424,7 +404,7 @@ pub fn run_normalization(
     cfg: NormalizeConfig,
     threads_enabled: bool,
 ) -> Result<Option<NormalizationSummary>> {
-    log_normalize_csc(&mut dataset.matrix, cfg.scale_factor, threads_enabled)?;
+    log_normalize_csc(dataset.matrix_mut(), cfg.scale_factor, threads_enabled)?;
     Ok(Some(NormalizationSummary {
         method: "log1p".to_string(),
         scale_factor: cfg.scale_factor,

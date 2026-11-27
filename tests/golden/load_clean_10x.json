@@ -13,6 +13,6 @@
     "reported_cols": 4,
     "reported_nnz": 8
   },
-  "duplicates_handling": "none",
-  "col_sorted": false
+  "duplicates_handling": "sum",
+  "col_sorted": true
 }

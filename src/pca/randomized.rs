@@ -169,9 +169,9 @@ fn build_centered_hvg_matrix(
     // Seed with -mean so adding the sparse value yields the centered cell.
     let mut mat = Mat::<f32>::from_fn(n_cells, n_hvg, |_, j| -hvg_means[j]);
 
-    let col_ptr = &dataset.matrix.col_ptr;
-    let row_idx = &dataset.matrix.row_idx;
-    let values = &dataset.matrix.values;
+    let col_ptr = &dataset.matrix().col_ptr;
+    let row_idx = &dataset.matrix().row_idx;
+    let values = &dataset.matrix().values;
 
     for c in 0..n_cells {
         let start = col_ptr[c];

@@ -16,12 +16,6 @@ pub fn export_h5ad(path: &Path, result: &QcResult, config: &PipelineConfig) -> R
     let dataset = &result.dataset;
     let cell_qc = &result.cell_qc;
     let gene_qc = &result.gene_qc;
-    if dataset.cells.len() != dataset.n_cells() {
-        return Err(Error::invalid("cell count mismatch"));
-    }
-    if dataset.genes.len() != dataset.n_genes() {
-        return Err(Error::invalid("gene count mismatch"));
-    }
     if cell_qc.n_counts.len() != dataset.n_cells() {
         return Err(Error::invalid("cell QC length mismatch"));
     }
@@ -44,8 +38,8 @@ pub fn export_h5ad(path: &Path, result: &QcResult, config: &PipelineConfig) -> R
 }
 
 fn write_root_attrs(file: &hdf5::File, dataset: &Dataset) -> Result<()> {
-    let n_obs = dataset.cells.len() as i64;
-    let n_vars = dataset.genes.len() as i64;
+    let n_obs = dataset.cells().len() as i64;
+    let n_vars = dataset.genes().len() as i64;
     write_attr_string(file, "encoding-type", "anndata")?;
     write_attr_string(file, "encoding-version", "0.1.0")?;
     write_attr_scalar(file, "n_obs", n_obs)?;
@@ -55,7 +49,7 @@ fn write_root_attrs(file: &hdf5::File, dataset: &Dataset) -> Result<()> {
 
 fn write_matrices(file: &hdf5::File, dataset: &Dataset, counts: Option<&[f32]>) -> Result<()> {
     // Gene-by-cell CSC and cell-by-gene CSR use the same index layout.
-    let m = &dataset.matrix;
+    let m = dataset.matrix();
     let indices_i32: Vec<i32> = m
         .row_idx
         .iter()
@@ -116,7 +110,7 @@ fn write_obs(file: &hdf5::File, dataset: &Dataset, cell_qc: &CellQC) -> Result<(
         .map_err(|e| Error::hdf5("obs/group", e))?;
     write_group_attr_string(&obs, "_index", "_index")?;
 
-    let ids: Vec<VarLenUnicode> = checked_strings(dataset.cells.iter().map(|c| c.id.as_ref()))?;
+    let ids: Vec<VarLenUnicode> = checked_strings(dataset.cells().iter().map(|c| c.id.as_ref()))?;
     write_string_vec(&obs, "_index", &ids)?;
 
     write_dataset(&obs, "n_counts", &cell_qc.n_counts)?;
@@ -136,13 +130,14 @@ fn write_var(file: &hdf5::File, dataset: &Dataset, hvg: Option<&HVGResult>) -> R
         .map_err(|e| Error::hdf5("var/group", e))?;
     write_group_attr_string(&var, "_index", "_index")?;
 
-    let ids: Vec<VarLenUnicode> = checked_strings(dataset.genes.iter().map(|g| g.id.as_ref()))?;
+    let ids: Vec<VarLenUnicode> = checked_strings(dataset.genes().iter().map(|g| g.id.as_ref()))?;
     write_string_vec(&var, "_index", &ids)?;
 
-    let names: Vec<VarLenUnicode> = checked_strings(dataset.genes.iter().map(|g| g.name.as_ref()))?;
+    let names: Vec<VarLenUnicode> =
+        checked_strings(dataset.genes().iter().map(|g| g.name.as_ref()))?;
     write_string_vec(&var, "gene_name", &names)?;
 
-    let n_genes = dataset.genes.len();
+    let n_genes = dataset.genes().len();
     let (highly_variable, highly_variable_rank, means, variances): (
         &[bool],
         &[i32],
@@ -211,7 +206,7 @@ fn write_obsm(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<(
         .create_group("obsm")
         .map_err(|e| Error::hdf5("obsm/group", e))?;
     set_encoding(&obsm, "dict", "0.1.0")?;
-    let n_cells = dataset.cells.len();
+    let n_cells = dataset.cells().len();
     let n_components = pca.explained_variance.len();
     let expected_len = n_cells
         .checked_mul(n_components)
