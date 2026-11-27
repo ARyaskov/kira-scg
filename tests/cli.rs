@@ -103,3 +103,70 @@ fn matrix_market_checks_record_count_before_canonicalization() {
         }
     }
 }
+
+#[cfg(feature = "hdf5-io")]
+#[test]
+fn h5ad_api_rejects_unaligned_annotations_before_writing() {
+    use kira_scg::export::export_h5ad;
+    use kira_scg::filter::FilterConfig;
+    use kira_scg::hvg::HVGMode;
+    use kira_scg::normalize::NormalizeConfig;
+    use kira_scg::pca::PCAConfig;
+    use kira_scg::pipeline::{HvgConfig, PipelinePlan, run};
+
+    let scratch = scratch();
+    let output = scratch.join("output.h5ad");
+    fs::write(&output, b"original").unwrap();
+    let input = kira_scg::input::load(&fixture()).unwrap();
+    let plan = PipelinePlan {
+        qc: FilterConfig {
+            min_genes_per_cell: 1,
+            min_cells_per_gene: 1,
+            max_pct_mt: 1.0,
+        },
+        filter_order: Default::default(),
+        mito_genes: None,
+        threads: None,
+        normalization: Some(NormalizeConfig {
+            scale_factor: 10000.0,
+        }),
+        hvg: Some(HvgConfig {
+            mode: HVGMode::LegacyDispersion,
+            top_n: 2,
+            bins: 2,
+        }),
+        pca: Some(PCAConfig {
+            components: 1,
+            oversample: 1,
+            power_iters: 0,
+        }),
+    };
+    let mut result = run(input.dataset, &plan).unwrap();
+
+    let fraction = result.cell_qc.pct_mt.pop().unwrap();
+    assert!(
+        export_h5ad(&output, &result)
+            .unwrap_err()
+            .to_string()
+            .contains("cell QC pct_mt")
+    );
+    result.cell_qc.pct_mt.push(fraction);
+
+    let mean = result.hvg.as_mut().unwrap().means.pop().unwrap();
+    assert!(
+        export_h5ad(&output, &result)
+            .unwrap_err()
+            .to_string()
+            .contains("HVG means")
+    );
+    result.hvg.as_mut().unwrap().means.push(mean);
+
+    result.pca.as_mut().unwrap().scores.pop().unwrap();
+    assert!(
+        export_h5ad(&output, &result)
+            .unwrap_err()
+            .to_string()
+            .contains("PCA scores")
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"original");
+}

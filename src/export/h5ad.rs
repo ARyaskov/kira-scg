@@ -13,28 +13,109 @@ use crate::types::Dataset;
 
 /// Write a Scanpy-compatible `.h5ad`. Overwrites any existing file at `path`.
 pub fn export_h5ad(path: &Path, result: &QcResult) -> Result<()> {
+    validate_result(result)?;
     let dataset = &result.dataset;
-    let cell_qc = &result.cell_qc;
-    let gene_qc = &result.gene_qc;
-    if cell_qc.n_counts.len() != dataset.n_cells() {
-        return Err(Error::invalid("cell QC length mismatch"));
-    }
-    if gene_qc.n_cells.len() != dataset.n_genes() {
-        return Err(Error::invalid("gene QC length mismatch"));
-    }
-
     write_atomic(path, |temporary| {
         let file = hdf5::File::create(temporary).map_err(|error| Error::hdf5("open", error))?;
         write_root_attrs(&file, dataset)?;
         write_matrices(&file, result)?;
-        write_obs(&file, dataset, cell_qc)?;
-        write_var(&file, dataset, gene_qc, result.hvg.as_ref())?;
+        write_obs(&file, dataset, &result.cell_qc)?;
+        write_var(&file, dataset, &result.gene_qc, result.hvg.as_ref())?;
         write_uns(&file, &result.summary)?;
         if let Some(pca) = &result.pca {
             write_pca(&file, dataset, pca)?;
         }
         file.close().map_err(|error| Error::hdf5("close", error))
     })
+}
+
+fn validate_result(result: &QcResult) -> Result<()> {
+    let dataset = &result.dataset;
+    let cells = dataset.n_cells();
+    let genes = dataset.n_genes();
+    let qc = &result.cell_qc;
+    check_lengths(
+        cells,
+        [
+            ("cell QC n_counts", qc.n_counts.len()),
+            ("cell QC n_genes", qc.n_genes.len()),
+            ("cell QC pct_mt", qc.pct_mt.len()),
+        ],
+    )?;
+    check_lengths(genes, [("gene QC n_cells", result.gene_qc.n_cells.len())])?;
+
+    let integer = dataset.integer_counts();
+    if let Some(counts) = integer {
+        check_lengths(dataset.nnz(), [("integer counts", counts.len())])?;
+    }
+    if let Some(counts) = &result.counts {
+        check_lengths(dataset.nnz(), [("retained counts", counts.len())])?;
+        if integer.is_some() || result.summary.normalization.is_none() {
+            return Err(Error::invalid(
+                "retained floating-point counts do not match the expression stage",
+            ));
+        }
+    }
+    if result.summary.normalization.is_some() && integer.is_none() && result.counts.is_none() {
+        return Err(Error::invalid(
+            "normalized H5AD export requires retained counts",
+        ));
+    }
+
+    if let Some(hvg) = &result.hvg {
+        check_lengths(
+            genes,
+            [
+                ("HVG mask", hvg.highly_variable.len()),
+                ("HVG ranks", hvg.highly_variable_rank.len()),
+                ("HVG means", hvg.means.len()),
+                ("HVG variances", hvg.variances.len()),
+                ("HVG dispersions", hvg.dispersions.len()),
+            ],
+        )?;
+        if let Some(scores) = &hvg.zscores {
+            check_lengths(genes, [("HVG dispersion scores", scores.len())])?;
+        }
+        if let Some(residuals) = &hvg.residuals {
+            check_lengths(genes, [("HVG residuals", residuals.len())])?;
+        }
+    }
+    if let Some(pca) = &result.pca {
+        let components = pca.explained_variance.len();
+        if cells.checked_mul(components) != Some(pca.scores.len()) {
+            return Err(Error::invalid(
+                "PCA scores do not match cell and component dimensions",
+            ));
+        }
+        if genes.checked_mul(components).is_none()
+            || pca.genes.len().checked_mul(components) != Some(pca.components.len())
+            || pca.genes.iter().any(|&gene| gene >= genes)
+            || !pca.genes.is_sorted_by(|a, b| a < b)
+        {
+            return Err(Error::invalid(
+                "PCA loadings do not match their gene indices",
+            ));
+        }
+        check_lengths(
+            components,
+            [("PCA variance ratios", pca.explained_variance_ratio.len())],
+        )?;
+    }
+    Ok(())
+}
+
+fn check_lengths(
+    expected: usize,
+    actual: impl IntoIterator<Item = (&'static str, usize)>,
+) -> Result<()> {
+    for (field, length) in actual {
+        if length != expected {
+            return Err(Error::invalid(format!(
+                "{field} length {length} does not match expected length {expected}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn write_root_attrs(file: &hdf5::File, dataset: &Dataset) -> Result<()> {
@@ -200,19 +281,7 @@ fn write_pca(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<()
     write_matrix(&obsm, "X_pca", (dataset.n_cells(), k), &pca.scores)?;
 
     let n_genes = dataset.n_genes();
-    let size = n_genes
-        .checked_mul(k)
-        .ok_or_else(|| Error::invalid("PCA loadings overflow usize"))?;
-    if k.checked_mul(pca.genes.len()) != Some(pca.components.len())
-        || pca.explained_variance_ratio.len() != k
-        || pca.genes.iter().any(|&gene| gene >= n_genes)
-        || !pca.genes.is_sorted_by(|a, b| a < b)
-    {
-        return Err(Error::invalid(
-            "PCA output dimensions do not match its gene indices",
-        ));
-    }
-    let mut loadings = vec![0.0; size];
+    let mut loadings = vec![0.0; n_genes * k];
     for (selected, &gene) in pca.genes.iter().enumerate() {
         for component in 0..k {
             loadings[gene * k + component] = pca.components[component * pca.genes.len() + selected];
