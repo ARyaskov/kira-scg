@@ -3,6 +3,7 @@ pub mod error;
 pub mod export;
 pub mod filter;
 pub mod hvg;
+pub mod input;
 pub mod normalize;
 pub mod output;
 pub mod pca;

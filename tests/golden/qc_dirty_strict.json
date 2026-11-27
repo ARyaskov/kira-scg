@@ -9,6 +9,7 @@
     "min_cells_per_gene": 1
   },
   "filter_order": "simultaneous",
+  "excluded_non_rna_features": 0,
   "mitochondrial_annotation": "prefixes",
   "removal_reasons": {
     "cells_below_min_genes": 2,

@@ -12,6 +12,18 @@ pub struct Gene {
     pub is_mito: bool,
 }
 
+pub const RNA_FEATURE_TYPE: &str = "Gene Expression";
+
+impl Gene {
+    pub fn feature_type(&self) -> &str {
+        self.kind.as_deref().unwrap_or(RNA_FEATURE_TYPE)
+    }
+
+    pub fn is_rna(&self) -> bool {
+        self.feature_type() == RNA_FEATURE_TYPE
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Cell {
     pub id: Arc<str>,

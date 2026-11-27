@@ -1,5 +1,6 @@
 {
   "input_dir": "<INPUT_DIR>",
+  "input_format": "10x-mex",
   "files": {
     "matrix": "matrix.mtx",
     "features": "genes.tsv",
@@ -8,6 +9,7 @@
   "n_genes": 3,
   "n_cells": 4,
   "nnz": 6,
+  "non_rna_features": 0,
   "matrix_market": {
     "reported_rows": 3,
     "reported_cols": 4,

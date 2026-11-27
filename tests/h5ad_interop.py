@@ -36,7 +36,7 @@ def main(binary):
         data = anndata.read_h5ad(h5ad)
         counts = np.array([[4, 1, 0], [0, 1, 1]])
         assert data.obs_names.tolist() == ["dirty-1", "dirty-2"]
-        assert data.var_names.tolist() == ["MT-CO1", "GeneX", "GeneY"]
+        assert data.var_names.tolist() == ["MT-CO1", "ENSG100002", "ENSG100003"]
         np.testing.assert_array_equal(data.layers["counts"].toarray(), counts)
         np.testing.assert_allclose(
             data.X.toarray(), np.log1p(counts * (10000 / counts.sum(axis=1, keepdims=True))),

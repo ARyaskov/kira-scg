@@ -3,7 +3,7 @@
 kira-scg is a Rust CLI for preprocessing single-cell RNA-seq count matrices.
 
 It currently covers:
-- loading 10x MTX bundles via `kira-scio`
+- loading 10x MEX bundles and Cell Ranger feature-barcode HDF5 files
 - QC metrics for cells and genes
 - cell/gene filtering
 - optional normalization (`log1p` after library-size scaling)
@@ -16,12 +16,14 @@ It currently covers:
 - HDF5/OpenBLAS system prerequisites depending on platform
 
 ## Input
-`kira-scg` expects a 10x-style directory. `kira-scio` resolves plain or gzipped files and supports prefixed file names.
+`--input` accepts a 10x MEX directory or a Cell Ranger `filtered_feature_bc_matrix.h5` file. MEX discovery supports plain, gzipped, and prefixed files.
 
 Required dataset members:
 - `matrix.mtx` or `matrix.mtx.gz`
 - `features.tsv` or `features.tsv.gz` (fallback: `genes.tsv` / `genes.tsv.gz`)
 - `barcodes.tsv` or `barcodes.tsv.gz`
+
+`load` reports all modalities. `qc` processes `Gene Expression` only, records the number of excluded features, and exports the original feature IDs and symbols. Legacy two-column `genes.tsv` rows are treated as `Gene Expression`.
 
 ## Commands
 ### `load`

@@ -7,10 +7,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::{Error, Result};
 
 pub fn check_distinct_outputs(first: &Path, second: &Path) -> Result<()> {
-    if resolved_path(first)? == resolved_path(second)? {
+    if same_path(first, second)? {
         return Err(Error::invalid("JSON and H5AD output paths must differ"));
     }
     Ok(())
+}
+
+pub fn check_input_output(input: &Path, output: &Path) -> Result<()> {
+    if same_path(input, output)? {
+        return Err(Error::invalid("output path would replace an input file"));
+    }
+    Ok(())
+}
+
+fn same_path(first: &Path, second: &Path) -> Result<bool> {
+    let first = resolved_path(first)?;
+    let second = resolved_path(second)?;
+    #[cfg(windows)]
+    return Ok(first.to_string_lossy().to_lowercase() == second.to_string_lossy().to_lowercase());
+    #[cfg(not(windows))]
+    Ok(first == second)
 }
 
 fn resolved_path(path: &Path) -> Result<PathBuf> {

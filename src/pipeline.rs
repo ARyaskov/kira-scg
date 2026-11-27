@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 
-use kira_scio::{Reader, discover as discover_mtx_dataset};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
@@ -13,38 +12,11 @@ use crate::normalize::{NormalizeConfig, log_normalize_csc};
 use crate::pca::{PCAConfig, PCAResult, run_pca};
 use crate::qc::{CellQC, GeneQC, compute_cell_qc, compute_gene_qc, compute_gene_qc_for_cells};
 use crate::simd;
-use crate::types::{Cell, Dataset, Gene, is_mitochondrial};
+use crate::types::Dataset;
 
-pub struct DatasetAndSummary {
-    pub dataset: Dataset,
-    pub summary: Summary,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Summary {
-    pub input_dir: String,
-    pub files: SummaryFiles,
-    pub n_genes: usize,
-    pub n_cells: usize,
-    pub nnz: usize,
-    pub matrix_market: MatrixMarketSummary,
-    pub duplicates_handling: String,
-    pub col_sorted: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SummaryFiles {
-    pub matrix: String,
-    pub features: String,
-    pub barcodes: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct MatrixMarketSummary {
-    pub reported_rows: usize,
-    pub reported_cols: usize,
-    pub reported_nnz: usize,
-}
+pub use crate::input::{
+    DatasetAndSummary, MatrixMarketSummary, Summary, SummaryFiles, load_10x_dir,
+};
 
 pub struct QcResult {
     pub dataset: Dataset,
@@ -66,6 +38,7 @@ pub struct QcSummary {
     pub threads: usize,
     pub thresholds: QcThresholds,
     pub filter_order: FilterOrder,
+    pub excluded_non_rna_features: usize,
     pub mitochondrial_annotation: String,
     pub removal_reasons: RemovalReasons,
     pub before: QcCounts,
@@ -236,84 +209,6 @@ pub fn log_step(label: &str, start: Instant, extra: &str) {
     }
 }
 
-pub fn load_10x_dir(input_dir: &Path) -> Result<DatasetAndSummary> {
-    let paths = discover_mtx_dataset(input_dir).map_err(|e| Error::scio(input_dir, e))?;
-
-    let features_path = paths
-        .features
-        .clone()
-        .or(paths.genes.clone())
-        .ok_or_else(|| {
-            Error::invalid("missing required file: features.tsv(.gz) or genes.tsv(.gz)")
-        })?;
-    let barcodes_path = paths
-        .barcodes
-        .clone()
-        .ok_or_else(|| Error::invalid("missing required file: barcodes.tsv(.gz)"))?;
-
-    let canonical = Reader::new(input_dir)
-        .read_all()
-        .map_err(|e| Error::scio(input_dir, e))?;
-    let kira_scio::CanonicalData { metadata, matrix } = canonical;
-
-    let n_rows = matrix.n_genes;
-    let n_cols = matrix.n_cells;
-    let nnz = matrix.values.len();
-
-    if metadata.gene_ids.len() != n_rows || metadata.gene_symbols.len() != n_rows {
-        return Err(Error::invalid(
-            "kira-scio returned inconsistent gene metadata lengths",
-        ));
-    }
-    if metadata.barcodes.len() != n_cols {
-        return Err(Error::invalid(
-            "kira-scio returned inconsistent barcode metadata length",
-        ));
-    }
-
-    let genes: Vec<Gene> = metadata
-        .gene_ids
-        .iter()
-        .zip(metadata.gene_symbols.iter())
-        .map(|(id, symbol)| Gene {
-            id: Arc::<str>::from(id.as_str()),
-            name: Arc::<str>::from(symbol.as_str()),
-            kind: None,
-            is_mito: is_mitochondrial(id, symbol),
-        })
-        .collect();
-    let cells: Vec<Cell> = metadata
-        .barcodes
-        .iter()
-        .map(|id| Cell {
-            id: Arc::<str>::from(id.as_str()),
-        })
-        .collect();
-
-    let dataset = Dataset::new(matrix, genes, cells)?;
-
-    let summary = Summary {
-        input_dir: input_dir.to_string_lossy().into_owned(),
-        files: SummaryFiles {
-            matrix: paths.matrix.to_string_lossy().into_owned(),
-            features: features_path.to_string_lossy().into_owned(),
-            barcodes: barcodes_path.to_string_lossy().into_owned(),
-        },
-        n_genes: dataset.n_genes(),
-        n_cells: dataset.n_cells(),
-        nnz: dataset.nnz(),
-        matrix_market: MatrixMarketSummary {
-            reported_rows: n_rows,
-            reported_cols: n_cols,
-            reported_nnz: nnz,
-        },
-        duplicates_handling: "sum".to_string(),
-        col_sorted: true,
-    };
-
-    Ok(DatasetAndSummary { dataset, summary })
-}
-
 /// Run the validated plan on a dataset supplied by any input adapter.
 pub fn run(dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
     plan.validate()?;
@@ -337,6 +232,15 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
     #[cfg(not(feature = "threads"))]
     let threads = 1;
     let overall = Instant::now();
+    let excluded_non_rna_features = dataset.genes().iter().filter(|gene| !gene.is_rna()).count();
+    if excluded_non_rna_features != 0 {
+        let keep_rna: Vec<_> = dataset.genes().iter().map(|gene| gene.is_rna()).collect();
+        if keep_rna.iter().all(|&keep| !keep) {
+            return Err(Error::invalid("input contains no Gene Expression features"));
+        }
+        let keep_cells = vec![true; dataset.n_cells()];
+        dataset = filter_dataset(dataset, &keep_rna, &keep_cells)?;
+    }
     let mitochondrial_annotation = if let Some(annotation) = &plan.mito_genes {
         for gene in dataset.genes_mut() {
             gene.is_mito =
@@ -475,6 +379,7 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
             min_cells_per_gene: cfg.min_cells_per_gene,
         },
         filter_order: plan.filter_order,
+        excluded_non_rna_features,
         mitochondrial_annotation,
         removal_reasons,
         before,

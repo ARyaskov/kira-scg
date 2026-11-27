@@ -152,10 +152,12 @@ fn write_var(
     let names = checked_strings(genes.iter().map(|gene| gene.name.as_ref()))?;
     write_string_vec(&var, "_index", &ids)?;
     write_string_vec(&var, "gene_name", &names)?;
+    let kinds = checked_strings(genes.iter().map(|gene| gene.feature_type()))?;
+    write_string_vec(&var, "feature_type", &kinds)?;
     let mito: Vec<_> = genes.iter().map(|gene| gene.is_mito).collect();
     write_dataset(&var, "mt", &mito)?;
     write_dataset(&var, "n_cells_by_counts", &gene_qc.n_cells)?;
-    let mut columns = vec!["gene_name", "mt", "n_cells_by_counts"];
+    let mut columns = vec!["gene_name", "feature_type", "mt", "n_cells_by_counts"];
     if let Some(hvg) = hvg {
         write_dataset(&var, "highly_variable", &hvg.highly_variable)?;
         write_dataset(&var, "highly_variable_rank", &hvg.highly_variable_rank)?;
@@ -242,6 +244,11 @@ fn write_uns(file: &hdf5::File, summary: &QcSummary) -> Result<()> {
     )?;
 
     write_string_dataset_scalar(&qc, "filter_order", summary.filter_order.name())?;
+    write_dataset_scalar(
+        &qc,
+        "excluded_non_rna_features",
+        summary.excluded_non_rna_features as u64,
+    )?;
     write_string_dataset_scalar(
         &qc,
         "mitochondrial_annotation",

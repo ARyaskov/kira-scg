@@ -8,12 +8,12 @@ use kira_scg::error::{Error, Result};
 use kira_scg::export::export_h5ad;
 use kira_scg::filter::FilterConfig;
 use kira_scg::hvg::HVGMode;
+use kira_scg::input::{SummaryFiles, load};
 use kira_scg::normalize::NormalizeConfig;
-use kira_scg::output::{check_distinct_outputs, write_atomic};
+use kira_scg::output::{check_distinct_outputs, check_input_output, write_atomic};
 use kira_scg::pca::PCAConfig;
 use kira_scg::pipeline::{
-    ExportSummary, HvgConfig, MitoAnnotation, PipelinePlan, load_10x_dir, log_step, run,
-    validate_threads,
+    ExportSummary, HvgConfig, MitoAnnotation, PipelinePlan, log_step, run, validate_threads,
 };
 
 fn main() -> Result<()> {
@@ -26,7 +26,8 @@ fn main() -> Result<()> {
             threads,
         } => {
             validate_threads(threads)?;
-            let result = load_10x_dir(&input)?;
+            let result = load(&input)?;
+            validate_outputs(&result.summary.files, &out)?;
             write_summary(&out, &result.summary)?;
         }
         Command::Qc {
@@ -86,7 +87,11 @@ fn main() -> Result<()> {
             plan.validate()?;
 
             let t_load = Instant::now();
-            let loaded = load_10x_dir(&input)?;
+            let loaded = load(&input)?;
+            validate_outputs(&loaded.summary.files, &out)?;
+            if let Some(path) = &export_h5ad_path {
+                validate_outputs(&loaded.summary.files, path)?;
+            }
             log_step(
                 "load",
                 t_load,
@@ -117,6 +122,13 @@ fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn validate_outputs(files: &SummaryFiles, output: &std::path::Path) -> Result<()> {
+    for input in files.paths() {
+        check_input_output(input, output)?;
+    }
     Ok(())
 }
 
