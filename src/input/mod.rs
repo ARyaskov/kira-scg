@@ -105,12 +105,11 @@ pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
         .barcodes
         .ok_or_else(|| Error::invalid("missing required file: barcodes.tsv(.gz)"))?;
 
-    let matrix_market = read_matrix_market_header(&paths.matrix)?;
-    let matrix = kira_scio::formats::mtx10x::read_matrix(path, true)
-        .map_err(|error| Error::scio(path, error))?;
-
-    // kira-scio 0.1 returns symbols for both identifier fields and drops modality.
-    let mut genes = Vec::with_capacity(matrix.n_genes);
+    let mut lines = open_maybe_gz_existing(&paths.matrix)
+        .map_err(|error| Error::scio(&paths.matrix, error))?
+        .lines();
+    let (matrix_market, integer) = read_matrix_market_header(&paths.matrix, &mut lines)?;
+    let mut genes = Vec::new();
     for row in open_maybe_gz_existing(&features)
         .map_err(|error| Error::scio(&features, error))?
         .lines()
@@ -136,6 +135,13 @@ pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
         })
         .collect::<Result<_>>()?;
 
+    if genes.len() != matrix_market.reported_rows || cells.len() != matrix_market.reported_cols {
+        return Err(Error::mtx(
+            &paths.matrix,
+            "matrix dimensions and metadata lengths differ",
+        ));
+    }
+    let matrix = read_matrix_market_entries(&paths.matrix, lines, &matrix_market, integer)?;
     let files = SummaryFiles {
         matrix: paths.matrix,
         features: Some(features),
@@ -152,10 +158,10 @@ pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
     )
 }
 
-fn read_matrix_market_header(path: &Path) -> Result<MatrixMarketSummary> {
-    let mut header = open_maybe_gz_existing(path)
-        .map_err(|error| Error::scio(path, error))?
-        .lines();
+fn read_matrix_market_header(
+    path: &Path,
+    header: &mut impl Iterator<Item = std::io::Result<String>>,
+) -> Result<(MatrixMarketSummary, bool)> {
     let banner = header
         .next()
         .transpose()
@@ -189,15 +195,93 @@ fn read_matrix_market_header(path: &Path) -> Result<MatrixMarketSummary> {
             reported_rows
                 .checked_mul(*reported_cols)
                 .ok_or_else(|| Error::mtx(path, "matrix dimensions overflow usize"))?;
-            return Ok(MatrixMarketSummary {
-                reported_rows: *reported_rows,
-                reported_cols: *reported_cols,
-                reported_nnz: *reported_nnz,
-            });
+            return Ok((
+                MatrixMarketSummary {
+                    reported_rows: *reported_rows,
+                    reported_cols: *reported_cols,
+                    reported_nnz: *reported_nnz,
+                },
+                words[3] == "integer",
+            ));
         }
         break;
     }
     Err(Error::mtx(path, "missing matrix dimensions"))
+}
+
+fn read_matrix_market_entries(
+    path: &Path,
+    lines: impl Iterator<Item = std::io::Result<String>>,
+    header: &MatrixMarketSummary,
+    integer: bool,
+) -> Result<SoaCscMatrix> {
+    let mut columns = vec![Vec::new(); header.reported_cols];
+    let mut records = 0;
+    for line in lines {
+        let line = line.map_err(|error| Error::io(path, error))?;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('%') {
+            continue;
+        }
+        if records == header.reported_nnz {
+            return Err(Error::mtx(path, "coordinate record count exceeds header"));
+        }
+        records += 1;
+        let invalid = || Error::mtx(path, format!("invalid coordinate record {records}"));
+        let mut fields = line.split_whitespace();
+        let row = fields
+            .next()
+            .and_then(|text| text.parse::<usize>().ok())
+            .and_then(|row| row.checked_sub(1))
+            .filter(|&row| row < header.reported_rows)
+            .ok_or_else(invalid)?;
+        let col = fields
+            .next()
+            .and_then(|text| text.parse::<usize>().ok())
+            .and_then(|col| col.checked_sub(1))
+            .filter(|&col| col < header.reported_cols)
+            .ok_or_else(invalid)?;
+        let text = fields.next().ok_or_else(invalid)?;
+        let value = if integer {
+            text.parse::<u64>().ok().map(|n| n as f32)
+        } else {
+            text.parse::<f32>().ok()
+        }
+        .ok_or_else(invalid)?;
+        if fields.next().is_some() {
+            return Err(invalid());
+        }
+        columns[col].push((row, value));
+    }
+    if records != header.reported_nnz {
+        return Err(Error::mtx(
+            path,
+            format!(
+                "coordinate record count mismatch: expected {}, found {records}",
+                header.reported_nnz
+            ),
+        ));
+    }
+
+    let mut col_ptr = Vec::with_capacity(header.reported_cols + 1);
+    let mut row_idx = Vec::with_capacity(records);
+    let mut values = Vec::with_capacity(records);
+    col_ptr.push(0);
+    for mut column in columns {
+        column.sort_by_key(|entry| entry.0);
+        for (row, value) in column {
+            row_idx.push(row);
+            values.push(value);
+        }
+        col_ptr.push(values.len());
+    }
+    Ok(SoaCscMatrix {
+        n_genes: header.reported_rows,
+        n_cells: header.reported_cols,
+        col_ptr,
+        row_idx,
+        values,
+    })
 }
 
 fn make_gene(id: &str, name: &str, kind: &str) -> Gene {
