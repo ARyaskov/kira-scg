@@ -1,4 +1,5 @@
 use kira_scio::SoaCscMatrix;
+use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::qc::{CellQC, GeneQC};
@@ -9,6 +10,23 @@ pub struct FilterConfig {
     pub min_genes_per_cell: u32,
     pub max_pct_mt: f32,
     pub min_cells_per_gene: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum FilterOrder {
+    #[default]
+    Simultaneous,
+    CellsFirst,
+}
+
+impl FilterOrder {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Simultaneous => "simultaneous",
+            Self::CellsFirst => "cells-first",
+        }
+    }
 }
 
 pub fn build_cell_mask(cell_qc: &CellQC, cfg: &FilterConfig) -> Vec<bool> {

@@ -45,6 +45,10 @@ impl Dataset {
         &self.genes
     }
 
+    pub(crate) fn genes_mut(&mut self) -> &mut [Gene] {
+        &mut self.genes
+    }
+
     pub fn cells(&self) -> &[Cell] {
         &self.cells
     }

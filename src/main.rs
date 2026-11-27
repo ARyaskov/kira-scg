@@ -35,6 +35,8 @@ fn main() -> Result<()> {
             min_genes,
             min_cells,
             max_mt,
+            filter_order,
+            mito_genes,
             normalize,
             scale_factor,
             hvg_mode,
@@ -72,6 +74,8 @@ fn main() -> Result<()> {
             let mut result = run_qc_and_filter(QcRequest {
                 input_dir: &input,
                 filter: cfg,
+                filter_order,
+                mito_genes: mito_genes.as_deref(),
                 normalize: normalize_cfg,
                 hvg_mode,
                 hvg_top,

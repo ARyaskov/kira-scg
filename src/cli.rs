@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::filter::FilterOrder;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "kira-scg",
@@ -36,6 +38,12 @@ pub enum Command {
         min_cells: u32,
         #[arg(long, default_value_t = 0.2)]
         max_mt: f32,
+        /// Calculate gene thresholds before filtering or only on retained cells.
+        #[arg(long, value_enum, default_value_t = FilterOrder::Simultaneous)]
+        filter_order: FilterOrder,
+        /// One mitochondrial gene identifier or symbol per line.
+        #[arg(long)]
+        mito_genes: Option<PathBuf>,
         #[arg(long)]
         normalize: bool,
         #[arg(long, default_value_t = 10000.0)]

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -6,11 +7,11 @@ use kira_scio::{Reader, discover as discover_mtx_dataset};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
-use crate::filter::{FilterConfig, build_cell_mask, build_gene_mask, filter_dataset};
+use crate::filter::{FilterConfig, FilterOrder, build_cell_mask, build_gene_mask, filter_dataset};
 use crate::hvg::{HVGMode, HVGResult, run_hvg};
 use crate::normalize::{NormalizeConfig, log_normalize_csc};
 use crate::pca::{PCAConfig, PCAResult, run_pca};
-use crate::qc::{CellQC, GeneQC, compute_cell_qc, compute_gene_qc};
+use crate::qc::{CellQC, GeneQC, compute_cell_qc, compute_gene_qc, compute_gene_qc_for_cells};
 use crate::simd;
 use crate::types::{Cell, Dataset, Gene, is_mitochondrial};
 
@@ -61,6 +62,9 @@ pub struct QcSummary {
     pub stage: String,
     pub input_dir: String,
     pub thresholds: QcThresholds,
+    pub filter_order: FilterOrder,
+    pub mitochondrial_annotation: String,
+    pub removal_reasons: RemovalReasons,
     pub before: QcCounts,
     pub after: QcCounts,
     pub removed: QcRemoved,
@@ -92,6 +96,13 @@ pub struct QcCounts {
 pub struct QcRemoved {
     pub cells: usize,
     pub genes: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RemovalReasons {
+    pub cells_below_min_genes: usize,
+    pub cells_above_max_mito_fraction: usize,
+    pub genes_below_min_cells: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -235,6 +246,8 @@ pub fn load_10x_dir(input_dir: &Path) -> Result<DatasetAndSummary> {
 pub struct QcRequest<'a> {
     pub input_dir: &'a Path,
     pub filter: FilterConfig,
+    pub filter_order: FilterOrder,
+    pub mito_genes: Option<&'a Path>,
     pub normalize: Option<NormalizeConfig>,
     pub hvg_mode: Option<HVGMode>,
     pub hvg_top: usize,
@@ -247,6 +260,8 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
     let QcRequest {
         input_dir,
         filter: cfg,
+        filter_order,
+        mito_genes,
         normalize,
         hvg_mode,
         hvg_top,
@@ -258,7 +273,24 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
     let overall = Instant::now();
 
     let t_load = Instant::now();
-    let loaded = load_10x_dir(input_dir)?;
+    if !(0.0..=1.0).contains(&cfg.max_pct_mt) {
+        return Err(Error::invalid("max_mt must be a fraction between 0 and 1"));
+    }
+    let mut loaded = load_10x_dir(input_dir)?;
+    let mitochondrial_annotation = if let Some(path) = mito_genes {
+        let list = std::fs::read_to_string(path).map_err(|error| Error::io(path, error))?;
+        let genes: HashSet<_> = list
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        for gene in loaded.dataset.genes_mut() {
+            gene.is_mito = genes.contains(&*gene.id) || genes.contains(&*gene.name);
+        }
+        path.to_string_lossy().into_owned()
+    } else {
+        "prefixes".to_string()
+    };
     log_step(
         "load",
         t_load,
@@ -277,12 +309,29 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
 
     let t_qc = Instant::now();
     let pre_cell_qc = compute_cell_qc(loaded.dataset.matrix(), loaded.dataset.genes())?;
-    let pre_gene_qc = compute_gene_qc(loaded.dataset.matrix())?;
+    let keep_cell = build_cell_mask(&pre_cell_qc, &cfg);
+    let gene_cell_mask = match filter_order {
+        FilterOrder::Simultaneous => None,
+        FilterOrder::CellsFirst => Some(keep_cell.as_slice()),
+    };
+    let pre_gene_qc = compute_gene_qc_for_cells(loaded.dataset.matrix(), gene_cell_mask)?;
+    let keep_gene = build_gene_mask(&pre_gene_qc, &cfg);
+    let removal_reasons = RemovalReasons {
+        cells_below_min_genes: pre_cell_qc
+            .n_genes
+            .iter()
+            .filter(|&&n| n < cfg.min_genes_per_cell)
+            .count(),
+        cells_above_max_mito_fraction: pre_cell_qc
+            .pct_mt
+            .iter()
+            .filter(|&&fraction| fraction > cfg.max_pct_mt)
+            .count(),
+        genes_below_min_cells: keep_gene.iter().filter(|&&keep| !keep).count(),
+    };
     log_step("qc-pre", t_qc, "");
 
     let t_filter = Instant::now();
-    let keep_cell = build_cell_mask(&pre_cell_qc, &cfg);
-    let keep_gene = build_gene_mask(&pre_gene_qc, &cfg);
     let mut dataset = filter_dataset(loaded.dataset, &keep_gene, &keep_cell)?;
     log_step(
         "filter",
@@ -378,6 +427,9 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
             max_pct_mt: cfg.max_pct_mt,
             min_cells_per_gene: cfg.min_cells_per_gene,
         },
+        filter_order,
+        mitochondrial_annotation,
+        removal_reasons,
         before,
         after,
         removed,

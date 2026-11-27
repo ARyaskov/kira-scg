@@ -1,6 +1,7 @@
 """Exercise the installed CLI and independently read its output with AnnData."""
 
 from pathlib import Path
+import json
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -56,6 +57,44 @@ def main(binary):
         assert b"output paths must differ" in collision.stderr
         assert h5ad.read_bytes() == previous
         assert not list(out.glob(".kira-scg-*.tmp"))
+
+        for order, genes in (("simultaneous", 3), ("cells-first", 1)):
+            report = out / f"{order}.json"
+            subprocess.run(
+                [
+                    binary, "qc", "--input", fixture, "--out", report,
+                    "--min-genes", "2", "--min-cells", "2", "--max-mt", "1",
+                    "--filter-order", order,
+                ],
+                check=True,
+            )
+            summary = json.loads(report.read_text())
+            assert summary["filter_order"] == order
+            assert summary["after"]["n_genes"] == genes
+            assert summary["removal_reasons"]["genes_below_min_cells"] == 3 - genes
+
+        mito = out / "mito.txt"
+        mito.write_text("# User-specified mitochondrial set\nGeneX\n")
+        report = out / "custom-qc.json"
+        result = out / "custom-qc.h5ad"
+        subprocess.run(
+            [
+                binary, "qc", "--input", fixture, "--out", report,
+                "--min-genes", "2", "--min-cells", "1", "--max-mt", "0.25",
+                "--mito-genes", mito, "--export-h5ad", result,
+            ],
+            check=True,
+        )
+        data = anndata.read_h5ad(result)
+        assert data.obs_names.tolist() == ["dirty-1"]
+        assert data.var["mt"].tolist() == [False, True, False]
+        np.testing.assert_allclose(data.obs["pct_mt"], [0.2])
+        np.testing.assert_allclose(data.obs["pct_counts_mt"], [20.0])
+        assert json.loads(report.read_text())["removal_reasons"] == {
+            "cells_below_min_genes": 2,
+            "cells_above_max_mito_fraction": 1,
+            "genes_below_min_cells": 0,
+        }
 
 
 if __name__ == "__main__":

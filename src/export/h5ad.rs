@@ -8,7 +8,7 @@ use crate::hvg::HVGResult;
 use crate::output::write_atomic;
 use crate::pca::PCAResult;
 use crate::pipeline::{PipelineConfig, QcResult};
-use crate::qc::CellQC;
+use crate::qc::{CellQC, GeneQC};
 use crate::types::Dataset;
 
 /// Write a Scanpy-compatible `.h5ad`. Overwrites any existing file at `path`.
@@ -28,11 +28,11 @@ pub fn export_h5ad(path: &Path, result: &QcResult, config: &PipelineConfig) -> R
         write_root_attrs(&file, dataset)?;
         write_matrices(&file, dataset, result.counts.as_deref())?;
         write_obs(&file, dataset, cell_qc)?;
-        write_var(&file, dataset, result.hvg.as_ref())?;
+        write_var(&file, dataset, gene_qc, result.hvg.as_ref())?;
         if let Some(pca) = &result.pca {
             write_obsm(&file, dataset, pca)?;
         }
-        write_uns(&file, config)?;
+        write_uns(&file, config, result)?;
         file.close().map_err(|error| Error::hdf5("close", error))
     })
 }
@@ -114,82 +114,65 @@ fn write_obs(file: &hdf5::File, dataset: &Dataset, cell_qc: &CellQC) -> Result<(
     write_string_vec(&obs, "_index", &ids)?;
 
     write_dataset(&obs, "n_counts", &cell_qc.n_counts)?;
-    let n_genes: Vec<i32> = cell_qc.n_genes.iter().map(|&v| v as i32).collect();
-    write_dataset(&obs, "n_genes", &n_genes)?;
+    write_dataset(&obs, "n_genes", &cell_qc.n_genes)?;
     write_dataset(&obs, "pct_mt", &cell_qc.pct_mt)?;
-
-    let obs_columns = checked_strings(["n_counts", "n_genes", "pct_mt"].iter().copied())?;
+    write_dataset(&obs, "total_counts", &cell_qc.n_counts)?;
+    write_dataset(&obs, "n_genes_by_counts", &cell_qc.n_genes)?;
+    let mt_percentage: Vec<_> = cell_qc
+        .pct_mt
+        .iter()
+        .map(|fraction| fraction * 100.0)
+        .collect();
+    write_dataset(&obs, "pct_counts_mt", &mt_percentage)?;
+    let obs_columns = checked_strings([
+        "n_counts",
+        "n_genes",
+        "pct_mt",
+        "total_counts",
+        "n_genes_by_counts",
+        "pct_counts_mt",
+    ])?;
     write_group_attr_strings(&obs, "column-order", &obs_columns)?;
     set_encoding(&obs, "dataframe", "0.2.0")?;
     Ok(())
 }
 
-fn write_var(file: &hdf5::File, dataset: &Dataset, hvg: Option<&HVGResult>) -> Result<()> {
+fn write_var(
+    file: &hdf5::File,
+    dataset: &Dataset,
+    gene_qc: &GeneQC,
+    hvg: Option<&HVGResult>,
+) -> Result<()> {
     let var = file
         .create_group("var")
         .map_err(|e| Error::hdf5("var/group", e))?;
     write_group_attr_string(&var, "_index", "_index")?;
-
-    let ids: Vec<VarLenUnicode> = checked_strings(dataset.genes().iter().map(|g| g.id.as_ref()))?;
+    let genes = dataset.genes();
+    let ids = checked_strings(genes.iter().map(|gene| gene.id.as_ref()))?;
+    let names = checked_strings(genes.iter().map(|gene| gene.name.as_ref()))?;
     write_string_vec(&var, "_index", &ids)?;
-
-    let names: Vec<VarLenUnicode> =
-        checked_strings(dataset.genes().iter().map(|g| g.name.as_ref()))?;
     write_string_vec(&var, "gene_name", &names)?;
-
-    let n_genes = dataset.genes().len();
-    let (highly_variable, highly_variable_rank, means, variances): (
-        &[bool],
-        &[i32],
-        &[f32],
-        &[f32],
-    ) = if let Some(h) = hvg {
-        (
-            &h.highly_variable,
-            &h.highly_variable_rank,
-            h.selection_means.as_deref().unwrap_or(&h.means),
-            &h.variances,
-        )
-    } else {
-        let hv = vec![false; n_genes];
-        let hvr = vec![-1i32; n_genes];
-        let mn = vec![0f32; n_genes];
-        let vr = vec![0f32; n_genes];
-        write_dataset(&var, "highly_variable", &hv)?;
-        write_dataset(&var, "highly_variable_rank", &hvr)?;
-        write_dataset(&var, "means", &mn)?;
-        write_dataset(&var, "variances", &vr)?;
-        let var_columns = checked_strings(
-            [
-                "gene_name",
-                "highly_variable",
-                "highly_variable_rank",
-                "means",
-                "variances",
-            ]
-            .iter()
-            .copied(),
-        )?;
-        write_group_attr_strings(&var, "column-order", &var_columns)?;
-        set_encoding(&var, "dataframe", "0.2.0")?;
-        return Ok(());
-    };
-
-    write_dataset(&var, "highly_variable", highly_variable)?;
-    write_dataset(&var, "highly_variable_rank", highly_variable_rank)?;
-    write_dataset(&var, "means", means)?;
-    write_dataset(&var, "variances", variances)?;
-
-    let mut columns = vec![
-        "gene_name",
-        "highly_variable",
-        "highly_variable_rank",
-        "means",
-        "variances",
-    ];
+    let mito: Vec<_> = genes.iter().map(|gene| gene.is_mito).collect();
+    write_dataset(&var, "mt", &mito)?;
+    write_dataset(&var, "n_cells_by_counts", &gene_qc.n_cells)?;
+    let mut columns = vec!["gene_name", "mt", "n_cells_by_counts"];
     if let Some(hvg) = hvg {
+        write_dataset(&var, "highly_variable", &hvg.highly_variable)?;
+        write_dataset(&var, "highly_variable_rank", &hvg.highly_variable_rank)?;
+        write_dataset(
+            &var,
+            "means",
+            hvg.selection_means.as_deref().unwrap_or(&hvg.means),
+        )?;
+        write_dataset(&var, "variances", &hvg.variances)?;
         write_dataset(&var, "dispersions", &hvg.dispersions)?;
-        columns.push("dispersions");
+        columns.extend([
+            "highly_variable",
+            "highly_variable_rank",
+            "means",
+            "variances",
+            "dispersions",
+        ]);
         if let Some(scores) = &hvg.zscores {
             write_dataset(&var, "dispersions_norm", scores)?;
             columns.push("dispersions_norm");
@@ -197,8 +180,7 @@ fn write_var(file: &hdf5::File, dataset: &Dataset, hvg: Option<&HVGResult>) -> R
     }
     let var_columns = checked_strings(columns)?;
     write_group_attr_strings(&var, "column-order", &var_columns)?;
-    set_encoding(&var, "dataframe", "0.2.0")?;
-    Ok(())
+    set_encoding(&var, "dataframe", "0.2.0")
 }
 
 fn write_obsm(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<()> {
@@ -231,7 +213,7 @@ fn write_obsm(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<(
     set_encoding(&scores, "array", "0.2.0")
 }
 
-fn write_uns(file: &hdf5::File, config: &PipelineConfig) -> Result<()> {
+fn write_uns(file: &hdf5::File, config: &PipelineConfig, result: &QcResult) -> Result<()> {
     let uns = file
         .create_group("uns")
         .map_err(|e| Error::hdf5("uns/group", e))?;
@@ -255,6 +237,13 @@ fn write_uns(file: &hdf5::File, config: &PipelineConfig) -> Result<()> {
         &qc,
         "min_cells_per_gene",
         config.qc.min_cells_per_gene as i32,
+    )?;
+
+    write_string_dataset_scalar(&qc, "filter_order", result.summary.filter_order.name())?;
+    write_string_dataset_scalar(
+        &qc,
+        "mitochondrial_annotation",
+        &result.summary.mitochondrial_annotation,
     )?;
 
     if let Some(norm) = &config.normalization {

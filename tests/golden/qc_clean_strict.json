@@ -6,6 +6,13 @@
     "max_pct_mt": 0.5,
     "min_cells_per_gene": 1
   },
+  "filter_order": "simultaneous",
+  "mitochondrial_annotation": "prefixes",
+  "removal_reasons": {
+    "cells_below_min_genes": 0,
+    "cells_above_max_mito_fraction": 1,
+    "genes_below_min_cells": 0
+  },
   "before": {
     "n_cells": 4,
     "n_genes": 4,

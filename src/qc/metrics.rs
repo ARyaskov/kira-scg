@@ -74,6 +74,17 @@ pub fn compute_cell_qc(matrix: &SoaCscMatrix, genes: &[Gene]) -> Result<CellQC> 
 
 /// Per-gene count of cells with a non-zero entry.
 pub fn compute_gene_qc(matrix: &SoaCscMatrix) -> Result<GeneQC> {
+    compute_gene_qc_for_cells(matrix, None)
+}
+
+pub(crate) fn compute_gene_qc_for_cells(
+    matrix: &SoaCscMatrix,
+    keep_cells: Option<&[bool]>,
+) -> Result<GeneQC> {
+    if keep_cells.is_some_and(|keep| keep.len() != matrix.n_cells) {
+        return Err(Error::invalid("cell mask length does not match CSC"));
+    }
+    let keep = |&cell: &usize| keep_cells.is_none_or(|mask| mask[cell]);
     let n_genes = matrix.n_genes;
     if n_genes > u32::MAX as usize {
         return Err(Error::invalid("n_genes exceeds u32::MAX"));
@@ -87,6 +98,7 @@ pub fn compute_gene_qc(matrix: &SoaCscMatrix) -> Result<GeneQC> {
         use rayon::prelude::*;
         (0..n_cells)
             .into_par_iter()
+            .filter(keep)
             .fold(
                 || vec![0u32; n_genes],
                 |mut hist, c| {
@@ -112,7 +124,7 @@ pub fn compute_gene_qc(matrix: &SoaCscMatrix) -> Result<GeneQC> {
     #[cfg(not(feature = "threads"))]
     let n_cells_per_gene: Vec<u32> = {
         let mut n_cells_per_gene = vec![0u32; n_genes];
-        for c in 0..n_cells {
+        for c in (0..n_cells).filter(keep) {
             let start = col_ptr[c];
             let end = col_ptr[c + 1];
             for &r in &row_idx[start..end] {
