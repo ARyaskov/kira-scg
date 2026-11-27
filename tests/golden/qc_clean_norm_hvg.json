@@ -27,7 +27,7 @@
     "simd": "<SIMD>"
   },
   "hvg": {
-    "mode": "scanpy",
+    "mode": "legacy-dispersion",
     "top_n": 2,
     "n_selected": 2
   }

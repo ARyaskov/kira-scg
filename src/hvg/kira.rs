@@ -22,16 +22,6 @@ pub fn run_kira_hvg(means: Vec<f32>, variances: Vec<f32>, top_n: usize) -> Resul
         }
     }
 
-    if xs.len() < 5 {
-        return Ok(basic_result(
-            means,
-            variances,
-            dispersions,
-            residuals,
-            top_n,
-        ));
-    }
-
     // Permutation-sort so xs/ys/idxs stay aligned with a single sort pass.
     let mut perm: Vec<u32> = (0..xs.len() as u32).collect();
     perm.sort_by(|&a, &b| xs[a as usize].total_cmp(&xs[b as usize]));
@@ -58,9 +48,6 @@ pub fn run_kira_hvg(means: Vec<f32>, variances: Vec<f32>, top_n: usize) -> Resul
         let left_d = (x0 - xs_sorted[start]).abs();
         let right_d = (xs_sorted[end - 1] - x0).abs();
         let max_dist = left_d.max(right_d);
-        if max_dist == 0.0 {
-            continue;
-        }
 
         let mut sw = 0f32;
         let mut swx = 0f32;
@@ -69,8 +56,12 @@ pub fn run_kira_hvg(means: Vec<f32>, variances: Vec<f32>, top_n: usize) -> Resul
         let mut swxy = 0f32;
 
         for j in start..end {
-            let dx = (xs_sorted[j] - x0).abs() / max_dist;
-            let w = tricube(1.0 - dx);
+            let dx = (xs_sorted[j] - x0).abs();
+            let w = if max_dist > 0.0 {
+                tricube(dx / max_dist)
+            } else {
+                1.0
+            };
             let x = xs_sorted[j];
             let y = ys_sorted[j];
             sw += w;
@@ -107,12 +98,7 @@ pub fn run_kira_hvg(means: Vec<f32>, variances: Vec<f32>, top_n: usize) -> Resul
 
 #[inline]
 fn tricube(t: f32) -> f32 {
-    if t <= 0.0 {
-        0.0
-    } else {
-        let t3 = t * t * t;
-        t3 * t3
-    }
+    (1.0 - t.powi(3)).max(0.0).powi(3)
 }
 
 fn basic_result(
@@ -122,9 +108,21 @@ fn basic_result(
     residuals: Vec<f32>,
     top_n: usize,
 ) -> HVGResult {
-    let (highly_variable, highly_variable_rank) = select_top_indices(&residuals, top_n);
+    let scores: Vec<_> = residuals
+        .iter()
+        .map(|&value| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                f32::NEG_INFINITY
+            }
+        })
+        .collect();
+    let valid = scores.iter().filter(|score| score.is_finite()).count();
+    let (highly_variable, highly_variable_rank) = select_top_indices(&scores, top_n.min(valid));
     HVGResult {
         means,
+        selection_means: None,
         variances,
         dispersions,
         zscores: None,

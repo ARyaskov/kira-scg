@@ -40,7 +40,7 @@ pub enum Command {
         normalize: bool,
         #[arg(long, default_value_t = 10000.0)]
         scale_factor: f32,
-        #[arg(long, value_enum, default_value_t = HvgModeCli::Scanpy)]
+        #[arg(long, value_enum, default_value_t = HvgModeCli::LegacyDispersion)]
         hvg_mode: HvgModeCli,
         #[arg(long, default_value_t = 2000)]
         hvg_top: usize,
@@ -61,6 +61,8 @@ pub enum Command {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum HvgModeCli {
-    Scanpy,
+    #[value(alias = "scanpy")]
+    LegacyDispersion,
+    ScanpySeurat,
     Kira,
 }

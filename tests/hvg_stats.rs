@@ -55,3 +55,15 @@ fn all_zero_gene_yields_zero_stats() {
     assert_eq!(means[1], 0.0);
     assert_eq!(vars[1], 0.0);
 }
+
+#[test]
+fn kira_ranks_only_positive_residuals_with_tied_means() {
+    let result =
+        kira_scg::hvg::kira::run_kira_hvg(vec![2.0; 6], vec![1.0, 1.0, 1.0, 1.0, 16.0, 0.0], 6)
+            .unwrap();
+    assert_eq!(
+        result.highly_variable,
+        [false, false, false, false, true, false]
+    );
+    assert_eq!(result.highly_variable_rank, [-1, -1, -1, -1, 0, -1]);
+}

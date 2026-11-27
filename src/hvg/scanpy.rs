@@ -14,7 +14,7 @@ pub fn run_scanpy_hvg(
     let n = means.len();
     let mut dispersions = vec![0f32; n];
     let mut log_means = vec![0f32; n];
-    let mut bin_idx = vec![0u16; n];
+    let mut bin_idx = vec![0usize; n];
     let mut valid = vec![false; n];
 
     let mut min_log = f32::INFINITY;
@@ -59,7 +59,7 @@ pub fn run_scanpy_hvg(
         } else {
             0
         };
-        bin_idx[i] = b as u16;
+        bin_idx[i] = b;
 
         bin_count[b] += 1;
         let delta = dispersions[i] - bin_mean[b];
@@ -70,7 +70,7 @@ pub fn run_scanpy_hvg(
 
     let mut zscores = vec![0f32; n];
     for i in 0..n {
-        let b = bin_idx[i] as usize;
+        let b = bin_idx[i];
         let count = bin_count[b] as f32;
         let std = if count > 1.0 {
             (bin_m2[b] / count).sqrt()
@@ -89,6 +89,7 @@ pub fn run_scanpy_hvg(
 
     Ok(HVGResult {
         means,
+        selection_means: None,
         variances,
         dispersions,
         zscores: Some(zscores),

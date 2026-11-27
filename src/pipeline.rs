@@ -349,10 +349,7 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
             &format!("selected={n_selected} top_n={hvg_top}"),
         );
         hvg_summary = Some(HvgSummary {
-            mode: match mode {
-                HVGMode::Scanpy => "scanpy".to_string(),
-                HVGMode::Kira => "kira".to_string(),
-            },
+            mode: mode.name().to_string(),
             top_n: hvg_top,
             n_selected,
         });

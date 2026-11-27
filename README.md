@@ -7,7 +7,7 @@ It currently covers:
 - QC metrics for cells and genes
 - cell/gene filtering
 - optional normalization (`log1p` after library-size scaling)
-- optional HVG selection (`scanpy` or `kira` mode)
+- optional HVG selection (`legacy-dispersion`, `scanpy-seurat`, or `kira`)
 - optional PCA
 - optional AnnData `.h5ad` export
 
@@ -46,7 +46,7 @@ kira-scg qc \
   --max-mt 0.2 \
   --normalize \
   --scale-factor 10000 \
-  --hvg-mode scanpy \
+  --hvg-mode scanpy-seurat \
   --hvg-top 2000 \
   --hvg-bins 20 \
   --pca \
@@ -57,6 +57,7 @@ kira-scg qc \
 ```
 
 Notes:
+- `scanpy-seurat` implements the single-batch Seurat flavor of Scanpy 1.11.5. `scanpy` remains an alias for `legacy-dispersion`.
 - HVG is only executed when `--normalize` is enabled.
 - With normalization enabled, H5AD stores filtered input counts in `layers["counts"]` and log-normalized expression in `X`.
 - PCA requires HVG; running PCA without normalization/HVG returns an error.

@@ -59,7 +59,8 @@ fn main() -> Result<()> {
             };
             let normalize_cfg = normalize.then_some(NormalizeConfig { scale_factor });
             let hvg_mode = normalize.then_some(match hvg_mode {
-                HvgModeCli::Scanpy => HVGMode::Scanpy,
+                HvgModeCli::LegacyDispersion => HVGMode::LegacyDispersion,
+                HvgModeCli::ScanpySeurat => HVGMode::ScanpySeurat,
                 HvgModeCli::Kira => HVGMode::Kira,
             });
             let pca_cfg = pca.then_some(PCAConfig {

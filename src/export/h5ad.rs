@@ -4,7 +4,7 @@ use std::str::FromStr;
 use hdf5::types::VarLenUnicode;
 
 use crate::error::{Error, Result};
-use crate::hvg::{HVGMode, HVGResult};
+use crate::hvg::HVGResult;
 use crate::output::write_atomic;
 use crate::pca::PCAResult;
 use crate::pipeline::{PipelineConfig, QcResult};
@@ -152,7 +152,7 @@ fn write_var(file: &hdf5::File, dataset: &Dataset, hvg: Option<&HVGResult>) -> R
         (
             &h.highly_variable,
             &h.highly_variable_rank,
-            &h.means,
+            h.selection_means.as_deref().unwrap_or(&h.means),
             &h.variances,
         )
     } else {
@@ -185,17 +185,22 @@ fn write_var(file: &hdf5::File, dataset: &Dataset, hvg: Option<&HVGResult>) -> R
     write_dataset(&var, "means", means)?;
     write_dataset(&var, "variances", variances)?;
 
-    let var_columns = checked_strings(
-        [
-            "gene_name",
-            "highly_variable",
-            "highly_variable_rank",
-            "means",
-            "variances",
-        ]
-        .iter()
-        .copied(),
-    )?;
+    let mut columns = vec![
+        "gene_name",
+        "highly_variable",
+        "highly_variable_rank",
+        "means",
+        "variances",
+    ];
+    if let Some(hvg) = hvg {
+        write_dataset(&var, "dispersions", &hvg.dispersions)?;
+        columns.push("dispersions");
+        if let Some(scores) = &hvg.zscores {
+            write_dataset(&var, "dispersions_norm", scores)?;
+            columns.push("dispersions_norm");
+        }
+    }
+    let var_columns = checked_strings(columns)?;
     write_group_attr_strings(&var, "column-order", &var_columns)?;
     set_encoding(&var, "dataframe", "0.2.0")?;
     Ok(())
@@ -271,11 +276,7 @@ fn write_uns(file: &hdf5::File, config: &PipelineConfig) -> Result<()> {
             .create_group("hvg")
             .map_err(|e| Error::hdf5("uns/hvg", e))?;
         set_encoding(&g, "dict", "0.1.0")?;
-        let mode = match hvg.mode {
-            HVGMode::Scanpy => "scanpy",
-            HVGMode::Kira => "kira",
-        };
-        write_string_dataset_scalar(&g, "mode", mode)?;
+        write_string_dataset_scalar(&g, "mode", hvg.mode.name())?;
         write_dataset_scalar(&g, "top_n", hvg.top_n as i32)?;
     }
 
