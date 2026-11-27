@@ -122,7 +122,6 @@ fn basic_result(
     let (highly_variable, highly_variable_rank) = select_top_indices(&scores, top_n.min(valid));
     HVGResult {
         means,
-        selection_means: None,
         variances,
         dispersions,
         zscores: None,

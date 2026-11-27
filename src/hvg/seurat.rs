@@ -20,16 +20,14 @@ impl Moments {
 }
 
 /// Single-batch Scanpy 1.11.5 Seurat flavor with an explicit top-N cutoff.
-pub(super) fn run(
-    matrix: &SoaCscMatrix,
-    means: Vec<f32>,
-    top_n: usize,
-    bins: usize,
-) -> Result<HVGResult> {
+pub(super) fn run(matrix: &SoaCscMatrix, top_n: usize, bins: usize) -> Result<HVGResult> {
     if bins == 0 {
         return Err(crate::Error::invalid("hvg_bins must be > 0"));
     }
 
+    if matrix.n_cells == 0 {
+        return Err(crate::Error::invalid("n_cells is zero"));
+    }
     // Undo log1p for dispersion. Add the implicit zeros analytically.
     let mut genes = vec![Moments::default(); matrix.n_genes];
     for (&gene, &value) in matrix.row_idx.iter().zip(&matrix.values) {
@@ -96,8 +94,8 @@ pub(super) fn run(
         .filter(|(_, score)| !score.is_nan())
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut highly_variable = vec![false; means.len()];
-    let mut highly_variable_rank = vec![-1; means.len()];
+    let mut highly_variable = vec![false; matrix.n_genes];
+    let mut highly_variable_rank = vec![-1; matrix.n_genes];
     if let Some(cutoff) = top_n.min(ranked.len()).checked_sub(1).map(|i| ranked[i].1) {
         for (rank, &(gene, _)) in ranked
             .iter()
@@ -110,13 +108,10 @@ pub(super) fn run(
     }
 
     Ok(HVGResult {
-        means,
-        selection_means: Some(
-            selection_means
-                .into_iter()
-                .map(|mean| mean as f32)
-                .collect(),
-        ),
+        means: selection_means
+            .into_iter()
+            .map(|mean| mean as f32)
+            .collect(),
         variances,
         dispersions: dispersions.into_iter().map(|value| value as f32).collect(),
         zscores: Some(scores.into_iter().map(|value| value as f32).collect()),

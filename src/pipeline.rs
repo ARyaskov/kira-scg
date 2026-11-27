@@ -159,9 +159,7 @@ impl PipelinePlan {
             if self.hvg.is_none() {
                 return Err(Error::invalid("PCA requires HVG"));
             }
-            if pca.components == 0 || pca.components.checked_add(pca.oversample).is_none() {
-                return Err(Error::invalid("invalid PCA components or oversampling"));
-            }
+            pca.requested_width()?;
         }
         Ok(())
     }
@@ -340,7 +338,7 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
             .as_ref()
             .ok_or_else(|| Error::invalid("PCA requires HVG"))?;
         let t_pca = Instant::now();
-        let result = run_pca(&dataset, hvg, cfg, threads > 1)?;
+        let result = run_pca(&dataset, hvg, cfg)?;
         log_step(
             "pca",
             t_pca,

@@ -29,10 +29,10 @@ pub fn export_h5ad(path: &Path, result: &QcResult) -> Result<()> {
         write_matrices(&file, dataset, result.counts.as_deref())?;
         write_obs(&file, dataset, cell_qc)?;
         write_var(&file, dataset, gene_qc, result.hvg.as_ref())?;
-        if let Some(pca) = &result.pca {
-            write_obsm(&file, dataset, pca)?;
-        }
         write_uns(&file, &result.summary)?;
+        if let Some(pca) = &result.pca {
+            write_pca(&file, dataset, pca)?;
+        }
         file.close().map_err(|error| Error::hdf5("close", error))
     })
 }
@@ -161,11 +161,7 @@ fn write_var(
     if let Some(hvg) = hvg {
         write_dataset(&var, "highly_variable", &hvg.highly_variable)?;
         write_dataset(&var, "highly_variable_rank", &hvg.highly_variable_rank)?;
-        write_dataset(
-            &var,
-            "means",
-            hvg.selection_means.as_deref().unwrap_or(&hvg.means),
-        )?;
+        write_dataset(&var, "means", &hvg.means)?;
         write_dataset(&var, "variances", &hvg.variances)?;
         write_dataset(&var, "dispersions", &hvg.dispersions)?;
         columns.extend([
@@ -185,34 +181,69 @@ fn write_var(
     set_encoding(&var, "dataframe", "0.2.0")
 }
 
-fn write_obsm(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<()> {
+fn write_pca(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<()> {
+    let k = pca.explained_variance.len();
     let obsm = file
         .create_group("obsm")
-        .map_err(|e| Error::hdf5("obsm/group", e))?;
+        .map_err(|error| Error::hdf5("obsm", error))?;
     set_encoding(&obsm, "dict", "0.1.0")?;
-    let n_cells = dataset.cells().len();
-    let n_components = pca.explained_variance.len();
-    let expected_len = n_cells
-        .checked_mul(n_components)
-        .ok_or_else(|| Error::invalid("obsm/X_pca dimensions overflow usize when multiplied"))?;
-    if pca.scores.len() != expected_len {
-        return Err(Error::invalid(format!(
-            "PCA scores length {} does not match n_cells*n_components = {}",
-            pca.scores.len(),
-            expected_len
-        )));
+    write_matrix(&obsm, "X_pca", (dataset.n_cells(), k), &pca.scores)?;
+
+    let n_genes = dataset.n_genes();
+    let size = n_genes
+        .checked_mul(k)
+        .ok_or_else(|| Error::invalid("PCA loadings overflow usize"))?;
+    if k.checked_mul(pca.genes.len()) != Some(pca.components.len())
+        || pca.explained_variance_ratio.len() != k
+        || pca.genes.iter().any(|&gene| gene >= n_genes)
+        || !pca.genes.is_sorted_by(|a, b| a < b)
+    {
+        return Err(Error::invalid(
+            "PCA output dimensions do not match its gene indices",
+        ));
     }
-    let view = ndarray::ArrayView2::from_shape((n_cells, n_components), &pca.scores)
-        .map_err(|e| Error::hdf5("obsm/X_pca:reshape", e))?;
-    let scores = obsm
+    let mut loadings = vec![0.0; size];
+    for (selected, &gene) in pca.genes.iter().enumerate() {
+        for component in 0..k {
+            loadings[gene * k + component] = pca.components[component * pca.genes.len() + selected];
+        }
+    }
+    let varm = file
+        .create_group("varm")
+        .map_err(|error| Error::hdf5("varm", error))?;
+    set_encoding(&varm, "dict", "0.1.0")?;
+    write_matrix(&varm, "PCs", (n_genes, k), &loadings)?;
+
+    let info = file
+        .create_group("uns/pca")
+        .map_err(|error| Error::hdf5("uns/pca", error))?;
+    set_encoding(&info, "dict", "0.1.0")?;
+    write_dataset(&info, "variance", &pca.explained_variance)?;
+    write_dataset(&info, "variance_ratio", &pca.explained_variance_ratio)?;
+    let params = info
+        .create_group("params")
+        .map_err(|error| Error::hdf5("uns/pca/params", error))?;
+    set_encoding(&params, "dict", "0.1.0")?;
+    write_dataset_scalar(&params, "zero_center", true)?;
+    write_dataset_scalar(&params, "use_highly_variable", true)
+}
+
+fn write_matrix(
+    group: &hdf5::Group,
+    name: &str,
+    shape: (usize, usize),
+    values: &[f32],
+) -> Result<()> {
+    let view = ndarray::ArrayView2::from_shape(shape, values)
+        .map_err(|error| Error::hdf5("matrix:reshape", error))?;
+    let data = group
         .new_dataset::<f32>()
-        .shape([n_cells, n_components])
-        .create("X_pca")
-        .map_err(|e| Error::hdf5("obsm/X_pca", e))?;
-    scores
-        .write(view)
-        .map_err(|e| Error::hdf5("obsm/X_pca:write", e))?;
-    set_encoding(&scores, "array", "0.2.0")
+        .shape(shape)
+        .create(name)
+        .map_err(|error| Error::hdf5("matrix:create", error))?;
+    data.write(view)
+        .map_err(|error| Error::hdf5("matrix:write", error))?;
+    set_encoding(&data, "array", "0.2.0")
 }
 
 fn write_uns(file: &hdf5::File, summary: &QcSummary) -> Result<()> {

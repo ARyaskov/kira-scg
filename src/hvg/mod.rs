@@ -22,7 +22,6 @@ impl HVGMode {
 
 pub struct HVGResult {
     pub means: Vec<f32>,
-    pub selection_means: Option<Vec<f32>>,
     pub variances: Vec<f32>,
     pub dispersions: Vec<f32>,
     pub zscores: Option<Vec<f32>>,
@@ -37,11 +36,14 @@ pub fn run_hvg(
     top_n: usize,
     bins: usize,
 ) -> crate::error::Result<HVGResult> {
+    if matches!(mode, HVGMode::ScanpySeurat) {
+        return seurat::run(matrix, top_n, bins);
+    }
     let (means, variances) = stats::gene_mean_variance(matrix)?;
     match mode {
         HVGMode::LegacyDispersion => scanpy::run_scanpy_hvg(means, variances, top_n, bins),
-        HVGMode::ScanpySeurat => seurat::run(matrix, means, top_n, bins),
         HVGMode::Kira => kira::run_kira_hvg(means, variances, top_n),
+        HVGMode::ScanpySeurat => unreachable!(),
     }
 }
 

@@ -64,7 +64,7 @@ Notes:
 - `scanpy-seurat` implements the single-batch Seurat flavor of Scanpy 1.11.5. `scanpy` remains an alias for `legacy-dispersion`.
 - HVG requires `--normalize`. Pass `--no-hvg` to normalize without selecting highly variable genes.
 - With normalization enabled, H5AD stores filtered input counts in `layers["counts"]` and log-normalized expression in `X`.
-- PCA requires HVG; running PCA without normalization/HVG returns an error.
+- PCA requires HVG and at least two retained cells. It centers expression implicitly and exports scores, gene loadings, and explained variance in Scanpy-compatible fields.
 - `--threads <N>` is supported here too.
 
 ## Runtime notes

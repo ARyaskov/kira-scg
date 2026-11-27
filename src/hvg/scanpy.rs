@@ -89,7 +89,6 @@ pub fn run_scanpy_hvg(
 
     Ok(HVGResult {
         means,
-        selection_means: None,
         variances,
         dispersions,
         zscores: Some(zscores),
