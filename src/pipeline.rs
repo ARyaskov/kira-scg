@@ -49,6 +49,8 @@ pub struct MatrixMarketSummary {
 
 pub struct QcResult {
     pub dataset: Dataset,
+    /// Filtered input counts aligned to the dataset CSC indices after normalization.
+    pub counts: Option<Vec<f32>>,
     pub cell_qc: CellQC,
     pub gene_qc: GeneQC,
     pub hvg: Option<HVGResult>,
@@ -318,6 +320,7 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
     let gene_qc = compute_gene_qc(&dataset.matrix)?;
     log_step("qc-post", t_qc_post, "");
 
+    let counts = normalize.map(|_| dataset.matrix.values.clone());
     let normalization = if let Some(cfg) = normalize {
         let t_norm = Instant::now();
         let out = run_normalization(&mut dataset, cfg, threads_enabled)?;
@@ -410,6 +413,7 @@ pub fn run_qc_and_filter(req: QcRequest<'_>) -> Result<QcResult> {
 
     Ok(QcResult {
         dataset,
+        counts,
         cell_qc,
         gene_qc,
         hvg: hvg_result,

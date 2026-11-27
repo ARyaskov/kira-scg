@@ -88,15 +88,7 @@ fn main() -> Result<()> {
                     hvg: hvg_cfg,
                     pca: pca_cfg,
                 };
-                export_h5ad(
-                    &path,
-                    &result.dataset,
-                    &result.cell_qc,
-                    &result.gene_qc,
-                    result.hvg.as_ref(),
-                    result.pca.as_ref(),
-                    &pipeline_cfg,
-                )?;
+                export_h5ad(&path, &result, &pipeline_cfg)?;
                 log_step(
                     "export-h5ad",
                     t_export,

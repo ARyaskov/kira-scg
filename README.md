@@ -58,6 +58,7 @@ kira-scg qc \
 
 Notes:
 - HVG is only executed when `--normalize` is enabled.
+- With normalization enabled, H5AD stores filtered input counts in `layers["counts"]` and log-normalized expression in `X`.
 - PCA requires HVG; running PCA without normalization/HVG returns an error.
 - `--threads <N>` is supported here too.
 

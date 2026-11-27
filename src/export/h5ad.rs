@@ -6,20 +6,15 @@ use hdf5::types::VarLenUnicode;
 use crate::error::{Error, Result};
 use crate::hvg::{HVGMode, HVGResult};
 use crate::pca::PCAResult;
-use crate::pipeline::PipelineConfig;
-use crate::qc::{CellQC, GeneQC};
+use crate::pipeline::{PipelineConfig, QcResult};
+use crate::qc::CellQC;
 use crate::types::Dataset;
 
 /// Write a Scanpy-compatible `.h5ad`. Overwrites any existing file at `path`.
-pub fn export_h5ad(
-    path: &Path,
-    dataset: &Dataset,
-    cell_qc: &CellQC,
-    gene_qc: &GeneQC,
-    hvg: Option<&HVGResult>,
-    pca: Option<&PCAResult>,
-    config: &PipelineConfig,
-) -> Result<()> {
+pub fn export_h5ad(path: &Path, result: &QcResult, config: &PipelineConfig) -> Result<()> {
+    let dataset = &result.dataset;
+    let cell_qc = &result.cell_qc;
+    let gene_qc = &result.gene_qc;
     if dataset.cells.len() != dataset.n_cells() {
         return Err(Error::invalid("cell count mismatch"));
     }
@@ -36,10 +31,10 @@ pub fn export_h5ad(
     let file = hdf5::File::create(path).map_err(|e| Error::hdf5("open", e))?;
 
     write_root_attrs(&file, dataset)?;
-    write_x(&file, dataset)?;
+    write_matrices(&file, dataset, result.counts.as_deref())?;
     write_obs(&file, dataset, cell_qc)?;
-    write_var(&file, dataset, hvg)?;
-    if let Some(pca) = pca {
+    write_var(&file, dataset, result.hvg.as_ref())?;
+    if let Some(pca) = &result.pca {
         write_obsm(&file, dataset, pca)?;
     }
     write_uns(&file, config)?;
@@ -57,18 +52,9 @@ fn write_root_attrs(file: &hdf5::File, dataset: &Dataset) -> Result<()> {
     Ok(())
 }
 
-fn write_x(file: &hdf5::File, dataset: &Dataset) -> Result<()> {
-    let x = file
-        .create_group("X")
-        .map_err(|e| Error::hdf5("X/group", e))?;
-
-    // CSC[n_genes, n_cells] and CSR[n_cells, n_genes] share the same byte layout,
-    // so the transposed-view in AnnData semantics is a zero-copy relabel.
+fn write_matrices(file: &hdf5::File, dataset: &Dataset, counts: Option<&[f32]>) -> Result<()> {
+    // Gene-by-cell CSC and cell-by-gene CSR use the same index layout.
     let m = &dataset.matrix;
-    let nnz = m.values.len();
-    let n_obs = m.n_cells as i64;
-    let n_vars = m.n_genes as i64;
-
     let indices_i32: Vec<i32> = m
         .row_idx
         .iter()
@@ -80,26 +66,37 @@ fn write_x(file: &hdf5::File, dataset: &Dataset) -> Result<()> {
         .map(|&v| i64::try_from(v).map_err(|_| Error::invalid("indptr exceeds i64::MAX")))
         .collect::<Result<Vec<_>>>()?;
 
-    x.new_dataset::<f32>()
-        .shape(nnz)
-        .create("data")
-        .map_err(|e| Error::hdf5("X/data", e))?
-        .write(&m.values)
-        .map_err(|e| Error::hdf5("X/data:write", e))?;
-    x.new_dataset::<i32>()
-        .shape(nnz)
-        .create("indices")
-        .map_err(|e| Error::hdf5("X/indices", e))?
-        .write(&indices_i32)
-        .map_err(|e| Error::hdf5("X/indices:write", e))?;
-    x.new_dataset::<i64>()
-        .shape(indptr_i64.len())
-        .create("indptr")
-        .map_err(|e| Error::hdf5("X/indptr", e))?
-        .write(&indptr_i64)
-        .map_err(|e| Error::hdf5("X/indptr:write", e))?;
+    let shape = [m.n_cells as i64, m.n_genes as i64];
+    let x = file
+        .create_group("X")
+        .map_err(|e| Error::hdf5("X/group", e))?;
+    write_csr(&x, shape, &indices_i32, &indptr_i64, &m.values)?;
+    if let Some(counts) = counts {
+        let layers = file
+            .create_group("layers")
+            .map_err(|e| Error::hdf5("layers", e))?;
+        set_group_encoding(&layers, "dict", "0.1.0")?;
+        let group = layers
+            .create_group("counts")
+            .map_err(|e| Error::hdf5("layers/counts", e))?;
+        write_csr(&group, shape, &indices_i32, &indptr_i64, counts)?;
+    }
+    Ok(())
+}
 
-    let shape = [n_obs, n_vars];
+fn write_csr(
+    x: &hdf5::Group,
+    shape: [i64; 2],
+    indices: &[i32],
+    indptr: &[i64],
+    values: &[f32],
+) -> Result<()> {
+    if values.len() != indices.len() {
+        return Err(Error::invalid("CSR values and indices lengths differ"));
+    }
+    write_dataset(x, "data", values)?;
+    write_dataset(x, "indices", indices)?;
+    write_dataset(x, "indptr", indptr)?;
     x.new_attr::<i64>()
         .shape([2])
         .create("shape")
@@ -107,8 +104,8 @@ fn write_x(file: &hdf5::File, dataset: &Dataset) -> Result<()> {
         .write(&shape)
         .map_err(|e| Error::hdf5("X/shape:write", e))?;
 
-    write_group_attr_string(&x, "encoding-type", "csr_matrix")?;
-    write_group_attr_string(&x, "encoding-version", "0.1.0")?;
+    write_group_attr_string(x, "encoding-type", "csr_matrix")?;
+    write_group_attr_string(x, "encoding-version", "0.1.0")?;
     Ok(())
 }
 
