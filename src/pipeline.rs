@@ -11,7 +11,8 @@ use crate::hvg::{HVGMode, HVGResult, run_hvg};
 use crate::normalize::{NormalizeConfig, log_normalize_with_counts};
 use crate::pca::{PCAConfig, PCAResult, run_pca};
 use crate::qc::{
-    CellQC, GeneQC, compute_dataset_cell_qc, compute_gene_qc, compute_gene_qc_for_cells,
+    CellQC, CellQcReport, GeneQC, compute_dataset_cell_qc, compute_gene_qc,
+    compute_gene_qc_for_cells,
 };
 use crate::simd;
 use crate::types::Dataset;
@@ -25,6 +26,7 @@ pub struct QcResult {
     /// Filtered real-valued counts retained after normalization. Integer counts live in the dataset.
     pub counts: Option<Vec<f32>>,
     pub cell_qc: CellQC,
+    pub pre_filter_cell_qc: Option<CellQcReport>,
     pub gene_qc: GeneQC,
     pub hvg: Option<HVGResult>,
     pub pca: Option<PCAResult>,
@@ -54,6 +56,8 @@ pub struct QcSummary {
     pub pca: Option<PcaSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub export: Option<ExportSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_qc_tsv: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -115,6 +119,8 @@ pub struct PipelinePlan {
     pub normalization: Option<NormalizeConfig>,
     /// Keep counts after normalization for export or other consumers.
     pub retain_counts: bool,
+    /// Retain the input barcodes, metrics and filtering decisions for reporting.
+    pub report_cell_qc: bool,
     pub hvg: Option<HvgConfig>,
     pub pca: Option<PCAConfig>,
 }
@@ -283,7 +289,10 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
     log_step("qc-pre", t_qc, "");
 
     let t_filter = Instant::now();
+    let input_cells = plan.report_cell_qc.then(|| dataset.cells().to_vec());
     let mut dataset = filter_dataset(dataset, &keep_gene, &keep_cell)?;
+    let pre_filter_cell_qc =
+        input_cells.map(|cells| CellQcReport::new(cells, pre_cell_qc, keep_cell, cfg));
     log_step(
         "filter",
         t_filter,
@@ -396,6 +405,7 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
         hvg: hvg_summary,
         pca: pca_summary,
         export: None,
+        cell_qc_tsv: None,
     };
     log_step("total", overall, "");
 
@@ -403,6 +413,7 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
         dataset,
         counts,
         cell_qc,
+        pre_filter_cell_qc,
         gene_qc,
         hvg: hvg_result,
         pca: pca_result,

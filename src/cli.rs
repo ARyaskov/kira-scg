@@ -32,6 +32,9 @@ pub enum Command {
         out: PathBuf,
         #[arg(long)]
         export_h5ad: Option<PathBuf>,
+        /// Write per-cell RNA QC metrics and filtering decisions before filtering.
+        #[arg(long)]
+        cell_qc_tsv: Option<PathBuf>,
         #[arg(long, default_value_t = 200)]
         min_genes: u32,
         #[arg(long, default_value_t = 3)]

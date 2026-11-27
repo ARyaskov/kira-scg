@@ -21,6 +21,8 @@ With `KIRA_STATS=1`, stage timings go to stderr.
    Cell Ranger feature-barcode HDF5 file with the `hdf5-io` feature. Read gene
    identifiers, symbols, feature types and barcodes. The `load` report includes
    all modalities and shows Matrix Market header dimensions for MEX input.
+   The reader checks the advertised coordinate record count before removing
+   zeros or combining duplicates.
 2. **Select RNA and compute QC.** `qc` selects `Gene Expression` features and
    reports the number of other feature rows excluded. Legacy two-column
    `genes.tsv` files are interpreted as RNA. Compute per-cell total counts,
@@ -30,8 +32,10 @@ With `KIRA_STATS=1`, stage timings go to stderr.
    from the same input. With `cells-first`, the gene threshold uses retained
    cells. Preserve the relative order of both axes and recompute QC on the
    retained raw counts. The report counts failed criteria independently, so a
-   cell may contribute to more than one removal reason. `--max-mt` ranges from
-   zero to one.
+   cell may contribute to more than one removal reason. The optional
+   `--cell-qc-tsv` output lists every input RNA barcode in order, metrics before
+   cell and gene filtering, and the corresponding cell filter decisions.
+   `--max-mt` ranges from zero to one.
 4. **Normalize.** Optionally scale each cell's counts to `--scale-factor` and
    apply natural-log `log1p`. An empty cell remains zero. The result retains the
    filtered counts when requested in the plan, aligned to the same CSC indices.

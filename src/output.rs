@@ -8,7 +8,7 @@ use crate::{Error, Result};
 
 pub fn check_distinct_outputs(first: &Path, second: &Path) -> Result<()> {
     if same_path(first, second)? {
-        return Err(Error::invalid("JSON and H5AD output paths must differ"));
+        return Err(Error::invalid("output paths must differ"));
     }
     Ok(())
 }

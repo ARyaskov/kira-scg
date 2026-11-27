@@ -60,6 +60,7 @@ kira-scg qc \
 ```
 
 Notes:
+- Use `--cell-qc-tsv cells.tsv` for every input RNA barcode, its pre-filter QC metrics, the keep decision, and the two cell filter criteria. The TSV preserves input order and includes rejected cells.
 - `--filter-order cells-first` evaluates the gene threshold on retained cells. The default, `simultaneous`, evaluates both masks on the input matrix.
 - `--max-mt` uses a fraction from 0 to 1. `--mito-genes` overrides the prefix rule with a file containing one gene identifier or symbol per line. The H5AD column `pct_counts_mt` uses percentages from 0 to 100.
 - `scanpy-seurat` implements the single-batch Seurat flavor of Scanpy 1.11.5. `scanpy` remains an alias for `legacy-dispersion`.

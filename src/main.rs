@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::time::Instant;
 
 use clap::Parser;
@@ -34,6 +35,7 @@ fn main() -> Result<()> {
             input,
             out,
             export_h5ad: export_h5ad_path,
+            cell_qc_tsv,
             min_genes,
             min_cells,
             max_mt,
@@ -51,18 +53,27 @@ fn main() -> Result<()> {
             pca_power_iters,
             threads,
         } => {
-            if let Some(path) = &export_h5ad_path {
-                if !cfg!(feature = "hdf5-io") {
-                    return Err(Error::FeatureDisabled {
-                        feature: "hdf5-io",
-                        path: path.clone(),
-                    });
-                }
-                check_distinct_outputs(&out, path)?;
+            if !cfg!(feature = "hdf5-io")
+                && let Some(path) = &export_h5ad_path
+            {
+                return Err(Error::FeatureDisabled {
+                    feature: "hdf5-io",
+                    path: path.clone(),
+                });
             }
-            if let Some(mito) = &mito_genes {
-                check_input_output(mito, &out)?;
-                if let Some(path) = &export_h5ad_path {
+            let outputs: Vec<_> = [
+                Some(out.as_path()),
+                export_h5ad_path.as_deref(),
+                cell_qc_tsv.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            for (index, &path) in outputs.iter().enumerate() {
+                for &previous in &outputs[..index] {
+                    check_distinct_outputs(previous, path)?;
+                }
+                if let Some(mito) = &mito_genes {
                     check_input_output(mito, path)?;
                 }
             }
@@ -82,6 +93,7 @@ fn main() -> Result<()> {
                 threads,
                 normalization: normalize.then_some(NormalizeConfig { scale_factor }),
                 retain_counts: export_h5ad_path.is_some(),
+                report_cell_qc: cell_qc_tsv.is_some(),
                 hvg: hvg_mode.map(|mode| HvgConfig {
                     mode: match mode {
                         HvgModeCli::LegacyDispersion => HVGMode::LegacyDispersion,
@@ -101,8 +113,7 @@ fn main() -> Result<()> {
 
             let t_load = Instant::now();
             let loaded = load(&input)?;
-            validate_outputs(&loaded.summary.files, &out)?;
-            if let Some(path) = &export_h5ad_path {
+            for path in outputs {
                 validate_outputs(&loaded.summary.files, path)?;
             }
             log_step(
@@ -130,6 +141,22 @@ fn main() -> Result<()> {
                     format: "h5ad".to_string(),
                     path: path.to_string_lossy().into_owned(),
                 });
+            }
+            if let Some(path) = cell_qc_tsv {
+                let report = result
+                    .pre_filter_cell_qc
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid("requested cell QC report was not produced"))?;
+                write_atomic(&path, |temporary| {
+                    let file = File::create(temporary).map_err(|error| Error::io(&path, error))?;
+                    let mut writer = BufWriter::new(&file);
+                    report
+                        .write_tsv(&mut writer)
+                        .map_err(|error| Error::io(&path, error))?;
+                    writer.flush().map_err(|error| Error::io(&path, error))?;
+                    file.sync_all().map_err(|error| Error::io(&path, error))
+                })?;
+                result.summary.cell_qc_tsv = Some(path.to_string_lossy().into_owned());
             }
             write_summary(&out, &result.summary)?;
         }

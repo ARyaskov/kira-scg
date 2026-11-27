@@ -38,7 +38,10 @@ fn qc_outputs_cannot_replace_the_mitochondrial_annotation() {
 
     let input = fixture();
     let alias = alias.join("../mito.txt");
-    let mut destinations = vec![("--out", alias.as_path())];
+    let mut destinations = vec![
+        ("--out", alias.as_path()),
+        ("--cell-qc-tsv", alias.as_path()),
+    ];
     if cfg!(feature = "hdf5-io") {
         destinations.push(("--export-h5ad", alias.as_path()));
     }
@@ -131,6 +134,7 @@ fn h5ad_api_rejects_unaligned_annotations_before_writing() {
             scale_factor: 10000.0,
         }),
         retain_counts: true,
+        report_cell_qc: false,
         hvg: Some(HvgConfig {
             mode: HVGMode::LegacyDispersion,
             top_n: 2,
@@ -205,6 +209,7 @@ fn normalization_retains_counts_only_when_requested() {
             scale_factor: 10000.0,
         }),
         retain_counts: false,
+        report_cell_qc: false,
         hvg: None,
         pca: None,
     };
@@ -232,4 +237,50 @@ fn normalization_retains_counts_only_when_requested() {
             assert!(!output.exists());
         }
     }
+}
+
+#[test]
+fn optional_cell_qc_tsv_records_pre_filter_metrics_and_both_reasons() {
+    let scratch = scratch();
+    let report = scratch.join("summary.json");
+    let tsv = scratch.join("cells.tsv");
+    let input = fixture();
+    let output = cli()
+        .args(["qc", "--input"])
+        .arg(&input)
+        .arg("--out")
+        .arg(&report)
+        .arg("--cell-qc-tsv")
+        .arg(&tsv)
+        .args(["--min-genes", "2", "--min-cells", "1", "--max-mt", "0.2"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let rows = fs::read_to_string(&tsv).unwrap();
+    assert_eq!(
+        rows.lines().collect::<Vec<_>>(),
+        [
+            "barcode\ttotal_counts\tn_genes_by_counts\tmt_fraction\tpct_counts_mt\tkept\tbelow_min_genes\tabove_max_mt",
+            "dirty-1\t5\t2\t0.8\t80\tfalse\tfalse\ttrue",
+            "dirty-2\t2\t2\t0\t0\ttrue\tfalse\tfalse",
+            "dirty-3\t1\t1\t0\t0\tfalse\ttrue\tfalse",
+            "dirty-4\t1\t1\t1\t100\tfalse\ttrue\ttrue",
+        ]
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(summary["after"]["n_cells"], 1);
+    assert_eq!(summary["cell_qc_tsv"], tsv.to_str().unwrap());
+
+    let output = cli()
+        .args(["qc", "--input"])
+        .arg(&input)
+        .arg("--out")
+        .arg(&tsv)
+        .arg("--cell-qc-tsv")
+        .arg(&tsv)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("output paths must differ"));
+    assert_eq!(fs::read_to_string(&tsv).unwrap(), rows);
 }
