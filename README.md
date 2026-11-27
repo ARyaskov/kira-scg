@@ -13,7 +13,8 @@ It currently covers:
 
 ## Requirements
 - Rust toolchain with `rustc >= 1.100`
-- HDF5/OpenBLAS system prerequisites depending on platform
+- C compiler and CMake for the bundled HDF5 build with the default features. PCA uses pure-Rust faer.
+- Use `cargo build --release --no-default-features` for a sequential CLI with MEX input and JSON output. `threads` enables Rayon, and `hdf5-io` enables Cell Ranger HDF5 input and H5AD output. Each feature can be enabled separately.
 
 ## Input
 `--input` accepts a 10x MEX directory or a Cell Ranger `filtered_feature_bc_matrix.h5` file. MEX discovery supports plain, gzipped, and prefixed files.
@@ -69,7 +70,7 @@ Notes:
 
 ## Runtime notes
 - Set `KIRA_STATS=1` to print per-stage timings.
-- Matrix is stored internally as CSC (`u32` indices, `f32` values).
+- Matrix is stored internally as gene-by-cell CSC (`usize` indices, `f32` values). Duplicate coordinates are summed and explicit zeros are removed.
 - Load summary reports discovered matrix/features/barcodes paths.
 
 ## Visual Validation (Golden Checks)
@@ -88,7 +89,7 @@ What it validates:
 - `qc` summary for three scenarios (strict clean, strict dirty, normalize+hvg).
 - Stable comparison via normalized fields (`input_dir`, discovered file paths, SIMD backend).
 
-If your binary is not at `target/debug/kira-scg.exe`, set:
+To select a binary explicitly, set:
 
 ```bash
 KIRA_SCG_BIN=/path/to/kira-scg ./scripts/verify-golden.sh

@@ -58,6 +58,28 @@ def main(binary):
         assert h5ad.read_bytes() == previous
         assert not list(out.glob(".kira-scg-*.tmp"))
 
+        bad_input = out / "bad-metadata"
+        bad_input.mkdir()
+        for source in fixture.iterdir():
+            contents = source.read_bytes()
+            if source.name == "genes.tsv":
+                contents = contents.replace(b"GeneX", b"Gene\x00X")
+            (bad_input / source.name).write_bytes(contents)
+        bad_report = out / "failed-write.json"
+        failed_write = subprocess.run(
+            [
+                binary, "qc", "--input", bad_input, "--out", bad_report,
+                "--min-genes", "1", "--min-cells", "1", "--max-mt", "1",
+                "--export-h5ad", h5ad,
+            ],
+            capture_output=True,
+        )
+        assert failed_write.returncode != 0
+        assert b"varlen_unicode" in failed_write.stderr
+        assert h5ad.read_bytes() == previous
+        assert not bad_report.exists()
+        assert not list(out.glob(".kira-scg-*.tmp"))
+
         for order, genes in (("simultaneous", 3), ("cells-first", 1)):
             report = out / f"{order}.json"
             subprocess.run(

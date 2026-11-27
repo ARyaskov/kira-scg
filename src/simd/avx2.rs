@@ -4,7 +4,7 @@ use core::arch::x86_64::*;
 
 use crate::simd::scalar;
 
-pub fn log1p_inplace(xs: &mut [f32]) {
+pub(super) fn log1p_inplace(xs: &mut [f32]) {
     // SAFETY: dispatcher only routes here when avx2+fma are detected.
     unsafe { log1p_inplace_avx2_fma(xs) }
 }
@@ -64,7 +64,8 @@ unsafe fn log1p_inplace_avx2_fma(xs: &mut [f32]) {
         p = _mm256_fmadd_ps(p, z2, c1);
 
         let log_m = _mm256_mul_ps(two, _mm256_mul_ps(z, p));
-        let out = _mm256_fmadd_ps(e, ln2, log_m);
+        let error = _mm256_sub_ps(x, _mm256_sub_ps(y, one));
+        let out = _mm256_add_ps(_mm256_fmadd_ps(e, ln2, log_m), _mm256_div_ps(error, y));
 
         // SAFETY: same bound as the load.
         unsafe { _mm256_storeu_ps(xs.as_mut_ptr().add(off), out) };

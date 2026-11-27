@@ -46,6 +46,27 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
+  minimal:
+    name: Minimal build (Rust 1.100.0)
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: minimal
+      - run: cargo clippy --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test --no-default-features --all-targets --locked
+      - name: Check MEX through the minimal CLI
+        run: |
+          cargo run --no-default-features --locked -- qc --input tests/fixtures/dirty_10x --out /tmp/kira-scg.json --min-genes 2 --min-cells 1 --max-mt 1 --normalize --no-hvg
+          if cargo run --no-default-features --locked -- qc --input tests/fixtures/dirty_10x --out /tmp/kira-scg.json --export-h5ad /tmp/disabled.h5ad; then
+            exit 1
+          fi
+
   # ---------------------------------------------------------------------
   # Build + test on all three host OSes. PCA is now faer-backed, so the
   # Windows job genuinely exercises the linalg path that the previous
@@ -145,5 +166,5 @@ jobs:
 
       - name: Verify H5AD with SingleCellExperiment and Seurat
         run: |
-          Rscript -e 'install.packages(c("BiocManager", "Seurat")); BiocManager::install("zellkonverter", ask = FALSE, update = FALSE)'
+          Rscript -e 'install.packages(c("BiocManager", "Seurat")); BiocManager::install(c("zellkonverter", "rhdf5", "HDF5Array"), ask = FALSE, update = FALSE)'
           Rscript tests/h5ad_interop.R ./target/release/kira-scg

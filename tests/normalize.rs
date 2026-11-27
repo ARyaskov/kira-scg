@@ -47,3 +47,21 @@ fn rejects_invalid_scale_factor() {
     assert!(log_normalize_csc(&mut m, f32::NAN, false).is_err());
     assert!(log_normalize_csc(&mut m, f32::INFINITY, false).is_err());
 }
+
+#[test]
+fn normalizes_small_counts_and_large_column_sums_without_overflow() {
+    let mut data = common::build_csc(
+        2,
+        2,
+        &[
+            (0, 0, f32::MIN_POSITIVE),
+            (1, 0, f32::MAX),
+            (1, 1, f32::MAX),
+        ],
+    );
+    log_normalize_csc(&mut data, 10000.0, false).unwrap();
+    let expected = [10000.0_f32.ln_1p(), 5000.0_f32.ln_1p(), 5000.0_f32.ln_1p()];
+    for (&got, want) in data.values.iter().zip(expected) {
+        assert!((got - want).abs() <= 1e-6, "{got} != {want}");
+    }
+}

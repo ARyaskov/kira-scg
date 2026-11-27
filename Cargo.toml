@@ -22,8 +22,9 @@ categories = [
 ]
 
 [features]
-default = ["threads"]
-threads = ["dep:rayon"]
+default = ["threads", "hdf5-io"]
+threads = ["dep:rayon", "faer/rayon"]
+hdf5-io = ["dep:hdf5", "dep:hdf5-sys", "dep:ndarray"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -34,13 +35,10 @@ kira-scio = { version = "0.1", default-features = false }
 rayon = { version = "1", optional = true }
 rand = "0.8"
 rand_distr = "0.4"
-hdf5 = "0.8"
-hdf5-sys = { version = "0.8", features = ["static", "zlib"] }
-ndarray = "0.15"
-faer = "0.22"
-
-[dev-dependencies]
-approx = "0.5"
+hdf5 = { version = "0.8", optional = true }
+hdf5-sys = { version = "0.8", features = ["static", "zlib"], optional = true }
+ndarray = { version = "0.15", optional = true }
+faer = { version = "0.22", default-features = false, features = ["std", "linalg"] }
 
 [profile.release]
 opt-level = 3

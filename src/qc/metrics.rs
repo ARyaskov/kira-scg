@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::types::Gene;
 
 pub struct CellQC {
-    pub n_counts: Vec<f32>,
+    pub n_counts: Vec<f64>,
     pub n_genes: Vec<u32>,
     pub pct_mt: Vec<f32>,
 }
@@ -21,7 +21,7 @@ pub fn compute_cell_qc(matrix: &SoaCscMatrix, genes: &[Gene]) -> Result<CellQC> 
     let n_cells = matrix.n_cells;
     let mito_flags: Vec<bool> = genes.iter().map(|g| g.is_mito).collect();
 
-    let mut n_counts = vec![0f32; n_cells];
+    let mut n_counts = vec![0f64; n_cells];
     let mut n_genes = vec![0u32; n_cells];
     let mut pct_mt = vec![0f32; n_cells];
 
@@ -30,13 +30,13 @@ pub fn compute_cell_qc(matrix: &SoaCscMatrix, genes: &[Gene]) -> Result<CellQC> 
     let values = &matrix.values;
     let mito_flags = mito_flags.as_slice();
 
-    let work = |c: usize, out_counts: &mut f32, out_n_genes: &mut u32, out_pct: &mut f32| {
+    let work = |c: usize, out_counts: &mut f64, out_n_genes: &mut u32, out_pct: &mut f32| {
         let start = col_ptr[c];
         let end = col_ptr[c + 1];
-        let mut sum = 0f32;
-        let mut mt_sum = 0f32;
+        let mut sum = 0f64;
+        let mut mt_sum = 0f64;
         for i in start..end {
-            let v = values[i];
+            let v = f64::from(values[i]);
             sum += v;
             let r = row_idx[i];
             if mito_flags[r] {
@@ -45,7 +45,11 @@ pub fn compute_cell_qc(matrix: &SoaCscMatrix, genes: &[Gene]) -> Result<CellQC> 
         }
         *out_counts = sum;
         *out_n_genes = (end - start) as u32;
-        *out_pct = if sum > 0.0 { mt_sum / sum } else { 0.0 };
+        *out_pct = if sum > 0.0 {
+            (mt_sum / sum) as f32
+        } else {
+            0.0
+        };
     };
 
     #[cfg(feature = "threads")]

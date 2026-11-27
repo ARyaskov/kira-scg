@@ -10,17 +10,17 @@ status <- system2(binary, c(
 ))
 stopifnot(status == 0L)
 
-sce <- zellkonverter::readH5AD(h5ad, reader = "R", X_name = "logcounts")
+sce <- zellkonverter::readH5AD(h5ad, reader = "R")
 counts <- matrix(c(4, 1, 0, 0, 1, 1), nrow = 3)
 normalized <- log1p(sweep(counts, 2, 10000 / colSums(counts), "*"))
 stopifnot(identical(colnames(sce), c("dirty-1", "dirty-2")))
 stopifnot(all(as.matrix(SummarizedExperiment::assay(sce, "counts")) == counts))
 stopifnot(isTRUE(all.equal(
-    unname(as.matrix(SummarizedExperiment::assay(sce, "logcounts"))),
+    unname(as.matrix(SummarizedExperiment::assay(sce, "X"))),
     normalized, tolerance = 1e-6
 )))
 
-seurat <- Seurat::as.Seurat(sce, counts = "counts", data = "logcounts")
+seurat <- Seurat::as.Seurat(sce, counts = "counts", data = "X")
 stopifnot(identical(colnames(seurat), colnames(sce)))
 stopifnot(all(as.matrix(SeuratObject::LayerData(seurat, layer = "counts")) == counts))
 stopifnot(isTRUE(all.equal(

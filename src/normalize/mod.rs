@@ -53,16 +53,13 @@ fn process_column(slice: &mut [f32], scale_factor: f32) {
     if slice.is_empty() {
         return;
     }
-    let mut total: f32 = 0.0;
-    for &v in slice.iter() {
-        total += v;
-    }
+    let total: f64 = slice.iter().map(|&value| f64::from(value)).sum();
     if total <= 0.0 {
         return;
     }
-    let inv = scale_factor / total;
-    for v in slice.iter_mut() {
-        *v *= inv;
+    let inv = f64::from(scale_factor) / total;
+    for value in slice.iter_mut() {
+        *value = (f64::from(*value) * inv) as f32;
     }
     simd::log1p_inplace(slice);
 }

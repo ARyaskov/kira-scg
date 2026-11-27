@@ -2,14 +2,15 @@
 //!
 //! Algorithm: `y = 1+x` → split mantissa `m ∈ [√2/2, √2)` and exp `e`
 //! via sqrt(2) range reduction → `ln(m) = 2·z·Σ z^{2k}/(2k+1)` with
-//! `z = (m-1)/(m+1)` (5-term Horner+FMA) → `e·ln(2) + ln(m)`.
+//! `z = (m-1)/(m+1)` (Horner+FMA) → `e·ln(2) + ln(m)`.
+//! Add a first-order correction for the rounding of `1 + x`.
 
 pub mod scalar;
 
 #[cfg(target_arch = "x86_64")]
-pub mod avx2;
+mod avx2;
 #[cfg(target_arch = "aarch64")]
-pub mod neon;
+mod neon;
 
 use std::sync::OnceLock;
 

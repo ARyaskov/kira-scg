@@ -2,7 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${KIRA_SCG_BIN:-$ROOT_DIR/target/debug/kira-scg.exe}"
+DEFAULT_BIN="$ROOT_DIR/target/debug/kira-scg"
+if [[ ! -x "$DEFAULT_BIN" && -x "$DEFAULT_BIN.exe" ]]; then
+  DEFAULT_BIN="$DEFAULT_BIN.exe"
+fi
+BIN="${KIRA_SCG_BIN:-$DEFAULT_BIN}"
 GOLDEN_DIR="$ROOT_DIR/tests/golden"
 FIXTURE_DIR="$ROOT_DIR/tests/fixtures"
 NODE_NORMALIZE="$ROOT_DIR/scripts/normalize-summary.mjs"

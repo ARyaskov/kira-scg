@@ -52,6 +52,12 @@ fn main() -> Result<()> {
             threads,
         } => {
             if let Some(path) = &export_h5ad_path {
+                if !cfg!(feature = "hdf5-io") {
+                    return Err(Error::FeatureDisabled {
+                        feature: "hdf5-io",
+                        path: path.clone(),
+                    });
+                }
                 check_distinct_outputs(&out, path)?;
             }
             let hvg_mode =

@@ -4,7 +4,7 @@ use core::arch::aarch64::*;
 
 use crate::simd::scalar;
 
-pub fn log1p_inplace(xs: &mut [f32]) {
+pub(super) fn log1p_inplace(xs: &mut [f32]) {
     // SAFETY: dispatcher only routes here on aarch64 with NEON.
     unsafe { log1p_inplace_neon(xs) }
 }
@@ -65,7 +65,8 @@ unsafe fn log1p_inplace_neon(xs: &mut [f32]) {
         p = vfmaq_f32(c1, p, z2);
 
         let log_m = vmulq_f32(two, vmulq_f32(z, p));
-        let out = vfmaq_f32(log_m, e, ln2);
+        let error = vsubq_f32(x, vsubq_f32(y, one));
+        let out = vaddq_f32(vfmaq_f32(log_m, e, ln2), vdivq_f32(error, y));
 
         // SAFETY: same bound as the load.
         unsafe { vst1q_f32(xs.as_mut_ptr().add(off), out) };

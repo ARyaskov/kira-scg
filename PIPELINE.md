@@ -1,205 +1,76 @@
 # Pipeline Specification for kira-scg
 
-## Pipeline Overview
-The pipeline is a strictly ordered sequence of transformations over a sparse gene-by-cell count matrix. The global invariants are:
-- Rows index genes, columns index cells.
-- All counts are non-negative and stored as `float32`.
-- All index arrays are zero-based and validated against declared dimensions.
-- The pipeline is deterministic given identical inputs and parameters.
+## Data and execution
 
-Input assumptions:
-- A valid 10x-style MTX bundle is provided.
-- Features and barcodes match matrix dimensions.
-- Matrix is in coordinate form with 1-based indices.
+The internal matrix is gene-by-cell CSC with `usize` indices and `f32` values.
+A dataset owns the matrix and its gene and cell metadata. Construction checks
+CSC dimensions, pointer bounds, gene indices and finite non-negative counts.
+Duplicate coordinates are summed, explicit zeros are removed, and gene indices
+are sorted within each cell.
 
-## Stage-by-Stage Description
+The CLI loads input and builds a validated pipeline plan. The Rust
+`pipeline::run(dataset, &plan)` entry point works on an already loaded dataset.
+The result owns the filtered data, metrics, optional analysis results and the
+summary used by both JSON and H5AD. An explicit `--threads` creates a run-local
+Rayon pool. Build with `--no-default-features` for sequential MEX/JSON processing.
+With `KIRA_STATS=1`, stage timings go to stderr.
 
-### 1. Input loading and parsing
-**Purpose**
-- Load the 10x MTX bundle and construct the initial sparse matrix.
+## Stages
 
-**Inputs**
-- `matrix.mtx(.gz)`, `features.tsv(.gz)`, `barcodes.tsv(.gz)`.
-- Dimensions: `n_genes x n_cells`.
+1. **Load.** Accept a 10x MEX directory (plain, gzipped or prefixed files) or a
+   Cell Ranger feature-barcode HDF5 file with the `hdf5-io` feature. Read gene
+   identifiers, symbols, feature types and barcodes. The `load` report includes
+   all modalities and shows Matrix Market header dimensions for MEX input.
+2. **Select RNA and compute QC.** `qc` selects `Gene Expression` features and
+   reports the number of other feature rows excluded. Legacy two-column
+   `genes.tsv` files are interpreted as RNA. Compute per-cell total counts,
+   number of expressed genes and mitochondrial fraction. Mark mitochondrial
+   genes using `--mito-genes` or case-insensitive prefixes on IDs and symbols.
+3. **Filter.** The default `simultaneous` order calculates cell and gene masks
+   from the same input. With `cells-first`, the gene threshold uses retained
+   cells. Preserve the relative order of both axes and recompute QC on the
+   retained raw counts. The report counts failed criteria independently, so a
+   cell may contribute to more than one removal reason. `--max-mt` ranges from
+   zero to one.
+4. **Normalize.** Optionally scale each cell's counts to `--scale-factor` and
+   apply natural-log `log1p`. An empty cell remains zero. The result retains the
+   filtered counts as a separate value buffer aligned to the same CSC indices.
+5. **Select highly variable genes.** Normalization enables HVG by default.
+   `--no-hvg` disables it. `legacy-dispersion` (also accepted as `scanpy`) bins
+   genes by log mean and standardizes dispersions in log-normalized data.
+   `scanpy-seurat` implements the single-batch Seurat flavor of Scanpy 1.11.5.
+   `kira` ranks positive residuals of a tricube-weighted local regression.
+6. **Compute PCA.** With HVG and at least two retained cells, randomized PCA
+   applies the centered expression matrix through sparse products. The sketch
+   width is bounded by the number of selected genes, the number of cells minus
+   one, and the requested components plus oversampling. Record the requested
+   and returned component counts. The RNG seed is fixed. Floating-point
+   reductions can differ slightly with the backend or thread count.
+7. **Export.** AnnData `X` uses cell-by-gene CSR, which shares the index layout
+   of the transposed internal CSC. `X` stores counts without normalization and
+   log-normalized expression with normalization. In the latter case,
+   `layers["counts"]` contains the filtered counts. `obs` and `var` carry QC and
+   gene metadata, including `pct_counts_mt` on a 0–100 scale. When computed, PCA
+   goes to `obsm["X_pca"]`, `varm["PCs"]`, and `uns["pca"]`.
+   `uns["kira_scg"]` describes applied stages and runtime parameters. Each file
+   is built beside its destination and then renamed into place.
 
-**Processing**
-- Parse features and barcodes.
-- Stream-parse MTX in coordinate format.
-- Build CSC via column histogram and prefix sums.
-- Validate indices and dimensions.
+## Scaling
 
-**Outputs**
-- `Dataset` with CSC matrix, gene metadata, and cell metadata.
-- Guarantees: valid CSC, consistent dimensions, deterministic ordering of input rows.
+Loading, filtering, normalization and basic QC scan the sparse entries.
+HVG moments include implicit zeros analytically. Kira's local regression
+evaluates a window per gene, so work grows quadratically in the number of
+eligible genes at fixed span.
 
-**Failure modes**
-- Missing files, invalid MTX header, mismatched dimensions, or out-of-bounds indices.
+PCA uses sparse products and thin SVD through faer. For `c` cells, `g` selected
+genes and sketch width `k`, the dominant dense buffers scale with
+`(c + g) * k`. The sparse products scan CSC entries per sketch column.
+H5AD output retains the existing CSR layout and converts index types for
+interoperability.
 
----
+## Compatibility checks
 
-### 2. Initial QC metric computation
-**Purpose**
-- Compute baseline cell- and gene-level statistics before filtering.
-
-**Inputs**
-- CSC matrix, gene annotations.
-- Dimensions: `n_genes x n_cells`.
-
-**Processing**
-- For each cell: total counts, number of expressed genes, mitochondrial fraction.
-- For each gene: number of expressing cells.
-
-**Outputs**
-- `CellQC` and `GeneQC` metrics.
-- Guarantees: per-cell and per-gene metrics align with the unfiltered matrix.
-
-**Failure modes**
-- None beyond invalid dimensions or metadata lengths.
-
----
-
-### 3. Cell- and gene-level filtering
-**Purpose**
-- Remove low-quality cells and lowly expressed genes.
-
-**Inputs**
-- `CellQC`, `GeneQC`, filtering thresholds.
-
-**Processing**
-- Build boolean masks for cells and genes.
-- Build index maps via prefix sums.
-- Rebuild CSC by selecting kept rows and columns.
-
-**Outputs**
-- Filtered `Dataset` with updated matrix, genes, and cells.
-- Guarantees: order preserved for retained cells and genes.
-
-**Failure modes**
-- None beyond invalid masks or index maps.
-
----
-
-### 4. Post-filter QC recomputation
-**Purpose**
-- Recompute metrics on the filtered matrix for export and downstream use.
-
-**Inputs**
-- Filtered `Dataset`.
-
-**Processing**
-- Repeat Stage 2 metrics on the filtered CSC.
-
-**Outputs**
-- `CellQC`, `GeneQC` aligned to filtered data.
-
-**Failure modes**
-- None beyond invalid dimensions.
-
----
-
-### 5. Library-size normalization
-**Purpose**
-- Normalize counts to a fixed library size and apply log1p.
-
-**Inputs**
-- Filtered CSC matrix.
-- Scale factor.
-
-**Processing**
-- Compute per-cell totals.
-- Scale each non-zero value by `scale_factor / total`.
-- Apply log1p in-place.
-
-**Outputs**
-- Normalized CSC matrix (values replaced in-place).
-
-**Failure modes**
-- Invalid scale factor or NaN propagation in input data.
-
----
-
-### 6. Highly Variable Gene (HVG) selection
-**Purpose**
-- Select genes with high biological variability.
-
-**Inputs**
-- Normalized CSC matrix.
-- HVG mode and parameters.
-
-**Processing**
-- Compute per-gene mean and variance via row-sorted COO and Welford's algorithm.
-- Scanpy mode: dispersion, log-mean binning, within-bin z-scores.
-- Kira mode: LOESS fit on log-mean/log-variance and residual ranking.
-
-**Outputs**
-- `HVGResult` with boolean mask and ranking.
-
-**Failure modes**
-- Degenerate data (e.g., all-zero genes) may reduce the effective HVG set.
-
----
-
-### 7. Final data materialization
-**Purpose**
-- Build dense HVG-restricted matrix and compute PCA if requested.
-
-**Inputs**
-- Filtered, normalized dataset.
-- HVG selection and PCA parameters.
-
-**Processing**
-- Dense row-major HVG matrix of shape `n_cells x n_hvg`.
-- Feature centering by HVG means.
-- Randomized SVD with fixed RNG seed.
-
-**Outputs**
-- `PCAResult` with scores, components, and explained variance.
-
-**Failure modes**
-- Missing HVG selection or invalid PCA parameters.
-
----
-
-### 8. Export to AnnData (`.h5ad`)
-**Purpose**
-- Materialize a Scanpy-compatible HDF5 file.
-
-**Inputs**
-- Filtered dataset, QC, HVG, PCA, and pipeline configuration.
-
-**Processing**
-- Convert CSC to CSR and write `X` with AnnData attributes.
-- Write `obs` and `var` as DataFrame groups with `column-order` attributes.
-- Write `obsm/X_pca` if present.
-- Write minimal `uns/kira_scg` metadata.
-
-**Outputs**
-- `.h5ad` file compliant with AnnData sparse and DataFrame contracts.
-
-**Failure modes**
-- Unavailable HDF5 backend or I/O errors.
-
-## Data Flow and Contracts
-- Loading and QC are lossless with respect to matrix values.
-- Filtering is lossy and reduces the matrix dimensions.
-- Normalization is lossy and replaces raw counts with log1p-normalized values.
-- HVG selection is lossy in the sense of selecting a subset for PCA.
-- Export preserves all retained data and metadata in AnnData structures.
-
-## Complexity Summary
-- Loading and CSC build: O(nnz)
-- QC: O(nnz)
-- Filtering and CSC rebuild: O(nnz)
-- Normalization: O(nnz)
-- HVG statistics: O(nnz + n_genes)
-- HVG selection: O(n_genes log n_genes)
-- PCA: O(n_cells * n_hvg * (k + power_iters)) with BLAS-backed multiplies
-- Export: O(nnz + n_cells + n_genes)
-
-## Determinism and Numerical Stability
-- PCA uses a fixed RNG seed and deterministic reductions.
-- Floating-point reductions use stable ordering where specified by the pipeline.
-- Cross-platform outputs are consistent up to floating-point rounding.
-
-## Intended Downstream Usage
-The output is suitable for Scanpy-based analyses, Seurat conversion, and any downstream method expecting normalized expression matrices, HVG annotations, and PCA embeddings in AnnData format.
+The CI suite exercises MEX and compressed Cell Ranger HDF5, reads H5AD with
+AnnData and zellkonverter, verifies counts and normalized expression through
+Seurat, checks Scanpy 1.11.5 HVG parity, and compares PCA to exact SVD. Rust CI
+pins 1.100.0 and also checks the minimal feature configuration.

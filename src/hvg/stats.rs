@@ -57,6 +57,7 @@ impl GeneAcc {
         self.m2 += delta * delta2;
     }
 
+    #[cfg(feature = "threads")]
     #[inline(always)]
     fn merge(&mut self, other: &Self) {
         if other.count == 0 {

@@ -8,6 +8,7 @@ use serde::{Serialize, Serializer};
 use crate::types::{Cell, Dataset, Gene, RNA_FEATURE_TYPE, is_mitochondrial};
 use crate::{Error, Result};
 
+#[cfg(feature = "hdf5-io")]
 mod cell_ranger;
 
 pub struct DatasetAndSummary {
@@ -84,10 +85,15 @@ pub struct MatrixMarketSummary {
 
 pub fn load(path: &Path) -> Result<DatasetAndSummary> {
     if path.is_file() {
-        cell_ranger::load(path)
-    } else {
-        load_10x_dir(path)
+        #[cfg(feature = "hdf5-io")]
+        return cell_ranger::load(path);
+        #[cfg(not(feature = "hdf5-io"))]
+        return Err(Error::FeatureDisabled {
+            feature: "hdf5-io",
+            path: path.to_path_buf(),
+        });
     }
+    load_10x_dir(path)
 }
 
 pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
