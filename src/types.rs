@@ -170,7 +170,7 @@ impl Dataset {
     }
 
     pub(crate) fn new_integer_expression(
-        mut input: CscInput<u64>,
+        input: CscInput<u64>,
         genes: Vec<Gene>,
         cells: Vec<Cell>,
         scale: ExpressionScale,
@@ -178,19 +178,15 @@ impl Dataset {
         if genes.len() != input.n_genes || cells.len() != input.n_cells {
             return Err(Error::invalid("CSC dimensions and metadata lengths differ"));
         }
-        canonicalize_counts(
-            input.n_cells,
-            input.n_genes,
-            &mut input.col_ptr,
-            &mut input.row_idx,
-            &mut input.values,
-            |entries| sum_integer_counts(entries.iter().map(|&(_, value)| value)),
-        )?;
-        Self::from_integer_csc(input.into_canonical_buffers(), genes, cells, scale)
+        let mut input = input.into_checked_buffers()?;
+        input.compact_columns(|entries| {
+            sum_integer_counts(entries.iter().map(|&(_, value)| value))
+        })?;
+        Self::from_integer_csc(input, genes, cells, scale)
     }
 
     pub(crate) fn from_integer_csc(
-        input: CanonicalCsc<u64>,
+        input: CscBuffers<u64>,
         genes: Vec<Gene>,
         cells: Vec<Cell>,
         scale: ExpressionScale,
@@ -387,16 +383,29 @@ pub struct CscInput<T> {
     pub values: Vec<T>,
 }
 
-pub(crate) struct CanonicalCsc<T> {
+pub(crate) struct CscBuffers<T> {
     pub col_ptr: Vec<u64>,
     pub row_idx: Vec<u32>,
     pub values: Vec<T>,
 }
 
 impl<T> CscInput<T> {
-    fn into_canonical_buffers(self) -> CanonicalCsc<T> {
-        // Local canonicalization checked the shape and row bounds before narrowing.
-        CanonicalCsc {
+    fn into_checked_buffers(self) -> Result<CscBuffers<T>> {
+        SoaCscMatrix::check_dims(self.n_cells, self.n_genes)
+            .map_err(|error| Error::invalid(error.to_string()))?;
+        let nnz = self.values.len();
+        if self.col_ptr.len() != self.n_cells + 1
+            || self.col_ptr.first() != Some(&0)
+            || self.col_ptr.last() != Some(&nnz)
+            || !self.col_ptr.is_sorted()
+            || self.row_idx.len() != nnz
+        {
+            return Err(Error::invalid("invalid CSC structure"));
+        }
+        if self.row_idx.iter().any(|&row| row >= self.n_genes) {
+            return Err(Error::invalid("CSC gene index is out of bounds"));
+        }
+        Ok(CscBuffers {
             col_ptr: self
                 .col_ptr
                 .into_iter()
@@ -404,11 +413,11 @@ impl<T> CscInput<T> {
                 .collect(),
             row_idx: self.row_idx.into_iter().map(|gene| gene as u32).collect(),
             values: self.values,
-        }
+        })
     }
 }
 
-impl CanonicalCsc<f32> {
+impl CscBuffers<f32> {
     pub(crate) fn into_matrix(self, n_cells: usize, n_genes: usize) -> Result<SoaCscMatrix> {
         validated_csc(n_cells, n_genes, self.col_ptr, self.row_idx, self.values)
     }
@@ -417,7 +426,7 @@ impl CanonicalCsc<f32> {
 impl TryFrom<CscInput<f32>> for SoaCscMatrix {
     type Error = Error;
 
-    fn try_from(mut input: CscInput<f32>) -> Result<Self> {
+    fn try_from(input: CscInput<f32>) -> Result<Self> {
         if input
             .values
             .iter()
@@ -427,16 +436,11 @@ impl TryFrom<CscInput<f32>> for SoaCscMatrix {
                 "CSC expression must be finite and non-negative",
             ));
         }
-        canonicalize_counts(
-            input.n_cells,
-            input.n_genes,
-            &mut input.col_ptr,
-            &mut input.row_idx,
-            &mut input.values,
-            |entries| sum_real_counts(entries.iter().map(|&(_, value)| value)),
-        )?;
         let (n_cells, n_genes) = (input.n_cells, input.n_genes);
-        input.into_canonical_buffers().into_matrix(n_cells, n_genes)
+        let mut input = input.into_checked_buffers()?;
+        input
+            .compact_columns(|entries| sum_real_counts(entries.iter().map(|&(_, value)| value)))?;
+        input.into_matrix(n_cells, n_genes)
     }
 }
 
@@ -451,61 +455,55 @@ fn validated_csc(
         .map_err(|error| Error::invalid(error.to_string()))
 }
 
-fn canonicalize_counts<T: Copy + Default + PartialEq>(
-    n_cells: usize,
-    n_genes: usize,
-    col_ptr: &mut [usize],
-    row_idx: &mut Vec<usize>,
-    values: &mut Vec<T>,
-    combine: impl Fn(&[(usize, T)]) -> Result<T>,
-) -> Result<()> {
-    SoaCscMatrix::check_dims(n_cells, n_genes)
-        .map_err(|error| Error::invalid(error.to_string()))?;
-    let nnz = values.len();
-    if n_cells.checked_add(1) != Some(col_ptr.len())
-        || col_ptr.first() != Some(&0)
-        || col_ptr.last() != Some(&nnz)
-        || col_ptr.windows(2).any(|range| range[0] > range[1])
-        || row_idx.len() != nnz
-    {
-        return Err(Error::invalid("invalid CSC structure"));
-    }
-    if row_idx.iter().any(|&row| row >= n_genes) {
-        return Err(Error::invalid("CSC gene index is out of bounds"));
-    }
-    let zero = T::default();
-    if !values.contains(&zero)
-        && col_ptr
-            .windows(2)
-            .all(|range| row_idx[range[0]..range[1]].is_sorted_by(|a, b| a < b))
-    {
-        return Ok(());
-    }
+impl<T: Copy + Default + PartialEq> CscBuffers<T> {
+    /// Remove zeros and combine duplicate rows after the caller checks the sparse layout.
+    pub(crate) fn compact_columns(
+        &mut self,
+        combine: impl Fn(&[(u32, T)]) -> Result<T>,
+    ) -> Result<()> {
+        let Self {
+            col_ptr,
+            row_idx,
+            values,
+        } = self;
+        if row_idx.len() != values.len() {
+            return Err(Error::invalid("CSC indices and values differ in length"));
+        }
+        let zero = T::default();
+        if !values.contains(&zero)
+            && col_ptr.windows(2).all(|range| {
+                row_idx[range[0] as usize..range[1] as usize].is_sorted_by(|a, b| a < b)
+            })
+        {
+            return Ok(());
+        }
 
-    // Compact in place. The write cursor never advances past the current column.
-    let mut entries = Vec::new();
-    let mut write_at = 0;
-    for col in 0..n_cells {
-        let start = col_ptr[col];
-        let end = col_ptr[col + 1];
-        col_ptr[col] = write_at;
-        entries.clear();
-        entries.extend(
-            row_idx[start..end]
-                .iter()
-                .copied()
-                .zip(values[start..end].iter().copied()),
-        );
-        canonical_column(&mut entries, &combine, |row, value| {
-            row_idx[write_at] = row;
-            values[write_at] = value;
-            write_at += 1;
-        })?;
+        // The write cursor never advances past the current column.
+        let mut entries = Vec::new();
+        let mut write_at = 0;
+        let n_cells = col_ptr.len() - 1;
+        for col in 0..n_cells {
+            let start = col_ptr[col] as usize;
+            let end = col_ptr[col + 1] as usize;
+            col_ptr[col] = write_at as u64;
+            entries.clear();
+            entries.extend(
+                row_idx[start..end]
+                    .iter()
+                    .copied()
+                    .zip(values[start..end].iter().copied()),
+            );
+            canonical_column(&mut entries, &combine, |row, value| {
+                row_idx[write_at] = row;
+                values[write_at] = value;
+                write_at += 1;
+            })?;
+        }
+        col_ptr[n_cells] = write_at as u64;
+        row_idx.truncate(write_at);
+        values.truncate(write_at);
+        Ok(())
     }
-    col_ptr[n_cells] = write_at;
-    row_idx.truncate(write_at);
-    values.truncate(write_at);
-    Ok(())
 }
 
 pub(crate) fn canonical_column<I: Copy + Ord, T: Copy + Default + PartialEq>(

@@ -3,15 +3,14 @@ use std::path::Path;
 use hdf5::types::TypeDescriptor;
 use hdf5::{Dataset, Group, H5Type};
 
-use crate::types::{Cell, CscInput, Dataset as ExpressionDataset};
+use crate::types::{
+    Cell, CscBuffers, Dataset as ExpressionDataset, ExpressionScale, sum_integer_counts,
+    sum_real_counts,
+};
 use crate::{Error, Result};
 
+use super::hdf5_sparse::CompressedLayout;
 use super::{DatasetAndSummary, SummaryFiles, finish, make_gene, validate_axes};
-
-enum InputMatrix {
-    Integer(CscInput<u64>),
-    Real(CscInput<f32>),
-}
 
 pub(super) fn load(path: &Path) -> Result<DatasetAndSummary> {
     let file = hdf5::File::open(path).map_err(|error| Error::hdf5("10x/open", error))?;
@@ -29,49 +28,22 @@ pub(super) fn load(path: &Path) -> Result<DatasetAndSummary> {
     };
     let n_genes = to_usize(*n_genes)?;
     let n_cells = to_usize(*n_cells)?;
-    let col_ptr = read_vector::<i64>(&group, "indptr")?
-        .into_iter()
-        .map(to_usize)
-        .collect::<Result<_>>()?;
-    let row_idx = read_vector::<i64>(&group, "indices")?
-        .into_iter()
-        .map(to_usize)
-        .collect::<Result<_>>()?;
     let data = vector(&group, "data")?;
+    let CompressedLayout {
+        pointers: col_ptr,
+        indices: row_idx,
+    } = CompressedLayout::read(
+        &vector(&group, "indptr")?,
+        &vector(&group, "indices")?,
+        n_cells,
+        n_genes,
+        data.size(),
+        "10x HDF5",
+    )?;
     let dtype = data
         .dtype()
         .and_then(|dtype| dtype.to_descriptor())
         .map_err(|error| Error::hdf5("10x/data-type", error))?;
-    let matrix = match dtype {
-        TypeDescriptor::Integer(_) | TypeDescriptor::Unsigned(_) => {
-            let values = if matches!(dtype, TypeDescriptor::Integer(_)) {
-                read_data::<i64>(&data)?
-                    .into_iter()
-                    .map(|value| {
-                        u64::try_from(value)
-                            .map_err(|_| Error::invalid("10x counts must be non-negative"))
-                    })
-                    .collect::<Result<_>>()?
-            } else {
-                read_data::<u64>(&data)?
-            };
-            InputMatrix::Integer(CscInput {
-                n_genes,
-                n_cells,
-                col_ptr,
-                row_idx,
-                values,
-            })
-        }
-        TypeDescriptor::Float(_) => InputMatrix::Real(CscInput {
-            n_genes,
-            n_cells,
-            col_ptr,
-            row_idx,
-            values: read_data::<f32>(&data)?,
-        }),
-        _ => return Err(Error::invalid("10x HDF5 data must contain numeric counts")),
-    };
 
     let ids = read_strings(&features, "id")?;
     let names = read_strings(&features, "name")?;
@@ -93,9 +65,55 @@ pub(super) fn load(path: &Path) -> Result<DatasetAndSummary> {
         .collect();
 
     validate_axes(&genes, &cells)?;
-    let dataset = match matrix {
-        InputMatrix::Integer(matrix) => ExpressionDataset::new_integer(matrix, genes, cells)?,
-        InputMatrix::Real(matrix) => ExpressionDataset::new(matrix.try_into()?, genes, cells)?,
+    if cells.len() != n_cells {
+        return Err(Error::invalid("CSC dimensions and metadata lengths differ"));
+    }
+    let dataset = match dtype {
+        TypeDescriptor::Integer(_) | TypeDescriptor::Unsigned(_) => {
+            let values = if matches!(dtype, TypeDescriptor::Integer(_)) {
+                read_data::<i64>(&data)?
+                    .into_iter()
+                    .map(|value| {
+                        u64::try_from(value)
+                            .map_err(|_| Error::invalid("10x counts must be non-negative"))
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                read_data::<u64>(&data)?
+            };
+            let mut counts = CscBuffers {
+                col_ptr,
+                row_idx,
+                values,
+            };
+            counts
+                .compact_columns(|entries| sum_integer_counts(entries.iter().map(|&(_, v)| v)))?;
+            ExpressionDataset::from_integer_csc(
+                counts,
+                genes,
+                cells,
+                ExpressionScale::RawIntegerCounts,
+            )?
+        }
+        TypeDescriptor::Float(_) => {
+            let values = read_data::<f32>(&data)?;
+            if values
+                .iter()
+                .any(|&value| !value.is_finite() || value < 0.0)
+            {
+                return Err(Error::invalid(
+                    "CSC expression must be finite and non-negative",
+                ));
+            }
+            let mut counts = CscBuffers {
+                col_ptr,
+                row_idx,
+                values,
+            };
+            counts.compact_columns(|entries| sum_real_counts(entries.iter().map(|&(_, v)| v)))?;
+            ExpressionDataset::new(counts.into_matrix(n_cells, n_genes)?, genes, cells)?
+        }
+        _ => return Err(Error::invalid("10x HDF5 data must contain numeric counts")),
     };
     let files = SummaryFiles {
         matrix: path.to_path_buf(),

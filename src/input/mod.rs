@@ -8,7 +8,7 @@ use kira_scio::{SoaCscMatrix, discover};
 use serde::{Serialize, Serializer};
 
 use crate::types::{
-    CanonicalCsc, Cell, Dataset, ExpressionProvenance, ExpressionScale, Gene, RNA_FEATURE_TYPE,
+    Cell, CscBuffers, Dataset, ExpressionProvenance, ExpressionScale, Gene, RNA_FEATURE_TYPE,
     canonical_column, is_mitochondrial, sum_integer_counts, sum_real_counts,
 };
 use crate::{Error, Result};
@@ -17,6 +17,8 @@ use crate::{Error, Result};
 mod anndata;
 #[cfg(feature = "hdf5-io")]
 mod cell_ranger;
+#[cfg(feature = "hdf5-io")]
+mod hdf5_sparse;
 #[cfg(feature = "hdf5-io")]
 mod hdf5_strings;
 
@@ -304,7 +306,7 @@ fn read_matrix_market_entries<T: std::str::FromStr + Copy + Default + PartialEq>
     header: &MatrixMarketSummary,
     valid_value: impl Fn(T) -> bool,
     combine: impl Fn(&[(u32, T)]) -> Result<T>,
-) -> Result<CanonicalCsc<T>> {
+) -> Result<CscBuffers<T>> {
     let mut columns: Vec<Vec<_>> = (0..header.reported_cols).map(|_| Vec::new()).collect();
     let mut records = 0;
     let mut buffer = String::new();
@@ -372,7 +374,7 @@ fn read_matrix_market_entries<T: std::str::FromStr + Copy + Default + PartialEq>
         })?;
         col_ptr.push(values.len() as u64);
     }
-    Ok(CanonicalCsc {
+    Ok(CscBuffers {
         col_ptr,
         row_idx,
         values,

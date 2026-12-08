@@ -1,14 +1,18 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use hdf5::types::{TypeDescriptor, VarLenAscii, VarLenUnicode};
+use hdf5::types::{FloatSize, TypeDescriptor, VarLenAscii, VarLenUnicode};
 use hdf5::{Dataset as H5Dataset, File, Group, H5Type, Location, LocationType};
 use ndarray::s;
 
 use crate::metadata::{Categorical, CellMetadata, Column};
-use crate::types::{Cell, CscInput, Dataset, ExpressionScale, RNA_FEATURE_TYPE};
+use crate::types::{
+    Cell, CscBuffers, Dataset, ExpressionScale, RNA_FEATURE_TYPE, sum_integer_counts,
+    sum_real_counts,
+};
 use crate::{Error, Result};
 
+use super::hdf5_sparse::CompressedLayout;
 use super::{DatasetAndSummary, InputOptions, SummaryFiles, make_gene, summarize};
 
 const DENSE_BLOCK_ELEMENTS: usize = 1 << 18;
@@ -84,20 +88,34 @@ pub(super) fn load(path: &Path, options: InputOptions<'_>) -> Result<DatasetAndS
         None => ExpressionScale::Unknown,
     };
     scale.validate()?;
+    let combine_integer =
+        |entries: &[(u32, u64)]| sum_integer_counts(entries.iter().map(|&(_, value)| value));
+    let combine_real =
+        |entries: &[(u32, f32)]| sum_real_counts(entries.iter().map(|&(_, value)| value));
     let mut dataset = match dtype {
         TypeDescriptor::Integer(_) => {
-            let input = map_values(matrix.read::<i64>()?, |v| {
-                u64::try_from(v)
-                    .map_err(|_| Error::invalid("negative H5AD expression is unsupported"))
-            })?;
-            Dataset::new_integer_expression(input, genes, cells, scale)?
+            let counts = matrix.read(
+                |value: i64| {
+                    u64::try_from(value)
+                        .map_err(|_| Error::invalid("negative H5AD expression is unsupported"))
+                },
+                combine_integer,
+            )?;
+            Dataset::from_integer_csc(counts, genes, cells, scale)?
         }
         TypeDescriptor::Unsigned(_) => {
-            Dataset::new_integer_expression(matrix.read::<u64>()?, genes, cells, scale)?
+            let counts = matrix.read(Ok::<u64, Error>, combine_integer)?;
+            Dataset::from_integer_csc(counts, genes, cells, scale)?
         }
-        TypeDescriptor::Float(_) => {
-            let input = map_values(matrix.read::<f64>()?, real_expression)?;
-            Dataset::new_expression(input.try_into()?, genes, cells, scale)?
+        TypeDescriptor::Float(size) => {
+            let counts = match size {
+                FloatSize::U4 => {
+                    matrix.read(|value: f32| real_expression(f64::from(value)), combine_real)?
+                }
+                FloatSize::U8 => matrix.read(real_expression, combine_real)?,
+            };
+            let matrix = counts.into_matrix(cells.len(), identifiers.len())?;
+            Dataset::new_expression(matrix, genes, cells, scale)?
         }
         _ => {
             return Err(Error::invalid(
@@ -152,20 +170,6 @@ fn real_expression(value: f64) -> Result<f32> {
     Ok(converted)
 }
 
-fn map_values<T, U>(input: CscInput<T>, convert: impl Fn(T) -> Result<U>) -> Result<CscInput<U>> {
-    Ok(CscInput {
-        n_cells: input.n_cells,
-        n_genes: input.n_genes,
-        col_ptr: input.col_ptr,
-        row_idx: input.row_idx,
-        values: input
-            .values
-            .into_iter()
-            .map(convert)
-            .collect::<Result<_>>()?,
-    })
-}
-
 struct MatrixReader {
     data: H5Dataset,
     shape: [usize; 2],
@@ -173,8 +177,7 @@ struct MatrixReader {
 }
 
 struct SparseLayout {
-    pointers: Vec<usize>,
-    indices: Vec<usize>,
+    compressed: CompressedLayout,
     csr: bool,
 }
 
@@ -214,29 +217,20 @@ impl MatrixReader {
                         "H5AD sparse dimensions do not match obs and var",
                     ));
                 }
-                let pointers = read_indices(&vector(&group, "indptr")?)?;
-                let indices = read_indices(&vector(&group, "indices")?)?;
                 let data = vector(&group, "data")?;
                 let [outer, inner] = if csr { shape } else { [shape[1], shape[0]] };
-                if outer.checked_add(1) != Some(pointers.len())
-                    || pointers.first() != Some(&0)
-                    || pointers.last() != Some(&indices.len())
-                    || !pointers.is_sorted()
-                    || data.size() != indices.len()
-                    || indices.iter().any(|&idx| idx >= inner)
-                {
-                    return Err(Error::invalid(
-                        "invalid H5AD sparse pointers, indices, or data length",
-                    ));
-                }
+                let compressed = CompressedLayout::read(
+                    &vector(&group, "indptr")?,
+                    &vector(&group, "indices")?,
+                    outer,
+                    inner,
+                    data.size(),
+                    "H5AD",
+                )?;
                 Ok(Self {
                     data,
                     shape,
-                    sparse: Some(SparseLayout {
-                        pointers,
-                        indices,
-                        csr,
-                    }),
+                    sparse: Some(SparseLayout { compressed, csr }),
                 })
             }
             _ => Err(Error::invalid(
@@ -245,67 +239,95 @@ impl MatrixReader {
         }
     }
 
-    fn read<T: H5Type + Copy + Default + PartialEq>(self) -> Result<CscInput<T>> {
+    fn read<T, U>(
+        self,
+        convert: impl Fn(T) -> Result<U>,
+        combine: impl Fn(&[(u32, U)]) -> Result<U>,
+    ) -> Result<CscBuffers<U>>
+    where
+        T: H5Type + Copy + Default + PartialEq,
+        U: Copy + Default + PartialEq,
+    {
         let [n_cells, n_genes] = self.shape;
-        let (col_ptr, row_idx, values) = match self.sparse {
-            Some(layout) => {
-                let values = self.data.read_raw::<T>().map_err(hdf_error)?;
-                if layout.csr {
-                    (layout.pointers, layout.indices, values)
-                } else {
-                    transpose_csc(&layout, &values, n_cells)?
-                }
-            }
-            None => dense_to_sparse::<T>(&self.data, n_cells, n_genes)?,
+        let Some(SparseLayout { compressed, csr }) = self.sparse else {
+            return dense_to_sparse(&self.data, n_cells, n_genes, convert);
         };
-        Ok(CscInput {
-            n_cells,
-            n_genes,
-            col_ptr,
-            row_idx,
-            values,
-        })
+        let values = self
+            .data
+            .read_raw::<T>()
+            .map_err(hdf_error)?
+            .into_iter()
+            .map(convert)
+            .collect::<Result<Vec<_>>>()?;
+        if compressed.indices.len() != values.len() {
+            return Err(Error::invalid(
+                "H5AD sparse indices and data differ in length",
+            ));
+        }
+        let mut counts = if csr {
+            CscBuffers {
+                col_ptr: compressed.pointers,
+                row_idx: compressed.indices,
+                values,
+            }
+        } else {
+            transpose_csc(compressed, &values, n_cells)?
+        };
+        counts.compact_columns(combine)?;
+        Ok(counts)
     }
 }
-
-type SparseBuffers<T> = (Vec<usize>, Vec<usize>, Vec<T>);
 
 fn transpose_csc<T: Copy + Default>(
-    layout: &SparseLayout,
+    layout: CompressedLayout,
     values: &[T],
     n_cells: usize,
-) -> Result<SparseBuffers<T>> {
-    let mut pointers = pointers_for(n_cells)?;
+) -> Result<CscBuffers<T>> {
+    let mut col_ptr = pointers_for(n_cells)?;
     for &cell in &layout.indices {
-        pointers[cell + 1] += 1;
+        col_ptr[cell as usize + 1] += 1;
     }
-    for i in 1..pointers.len() {
-        pointers[i] += pointers[i - 1];
+    for i in 1..col_ptr.len() {
+        col_ptr[i] += col_ptr[i - 1];
     }
-    let mut cursors = pointers[..n_cells].to_vec();
-    let mut output_indices = vec![0; values.len()];
+    let mut cursors = col_ptr[..n_cells].to_vec();
+    let mut row_idx = vec![0; values.len()];
     let mut output_values = vec![T::default(); values.len()];
     for (gene, range) in layout.pointers.windows(2).enumerate() {
-        for (offset, &cell) in layout.indices[range[0]..range[1]].iter().enumerate() {
-            let destination = cursors[cell];
-            cursors[cell] += 1;
-            output_indices[destination] = gene;
-            output_values[destination] = values[range[0] + offset];
+        let start = range[0] as usize;
+        let end = range[1] as usize;
+        for (&cell, &value) in layout.indices[start..end].iter().zip(&values[start..end]) {
+            let cursor = &mut cursors[cell as usize];
+            row_idx[*cursor as usize] = gene as u32;
+            output_values[*cursor as usize] = value;
+            *cursor += 1;
         }
     }
-    Ok((pointers, output_indices, output_values))
+    Ok(CscBuffers {
+        col_ptr,
+        row_idx,
+        values: output_values,
+    })
 }
 
-fn dense_to_sparse<T: H5Type + Copy + Default + PartialEq>(
+fn dense_to_sparse<T, U>(
     data: &H5Dataset,
     n_cells: usize,
     n_genes: usize,
-) -> Result<SparseBuffers<T>> {
-    let mut pointers = pointers_for(n_cells)?;
-    let mut indices = Vec::new();
-    let mut values = Vec::new();
+    convert: impl Fn(T) -> Result<U>,
+) -> Result<CscBuffers<U>>
+where
+    T: H5Type + Copy + Default + PartialEq,
+{
+    kira_scio::SoaCscMatrix::check_dims(n_cells, n_genes)
+        .map_err(|error| Error::invalid(error.to_string()))?;
+    let mut counts = CscBuffers {
+        col_ptr: pointers_for(n_cells)?,
+        row_idx: Vec::new(),
+        values: Vec::new(),
+    };
     if n_genes == 0 {
-        return Ok((pointers, indices, values));
+        return Ok(counts);
     }
     let rows_per_block = (DENSE_BLOCK_ELEMENTS / n_genes).max(1);
     for start in (0..n_cells).step_by(rows_per_block) {
@@ -316,17 +338,17 @@ fn dense_to_sparse<T: H5Type + Copy + Default + PartialEq>(
         for (cell, row) in rows.outer_iter().enumerate() {
             for (gene, &value) in row.iter().enumerate() {
                 if value != T::default() {
-                    indices.push(gene);
-                    values.push(value);
+                    counts.row_idx.push(gene as u32);
+                    counts.values.push(convert(value)?);
                 }
             }
-            pointers[start + cell + 1] = values.len();
+            counts.col_ptr[start + cell + 1] = counts.values.len() as u64;
         }
     }
-    Ok((pointers, indices, values))
+    Ok(counts)
 }
 
-fn pointers_for(n_cells: usize) -> Result<Vec<usize>> {
+fn pointers_for(n_cells: usize) -> Result<Vec<u64>> {
     let len = n_cells
         .checked_add(1)
         .ok_or_else(|| Error::invalid("H5AD cell axis overflow"))?;
@@ -336,24 +358,6 @@ fn pointers_for(n_cells: usize) -> Result<Vec<usize>> {
         .map_err(|_| Error::invalid("cannot allocate H5AD sparse pointers"))?;
     pointers.resize(len, 0);
     Ok(pointers)
-}
-
-fn read_indices(data: &H5Dataset) -> Result<Vec<usize>> {
-    match descriptor(data)? {
-        TypeDescriptor::Integer(_) => data
-            .read_raw::<i64>()
-            .map_err(hdf_error)?
-            .into_iter()
-            .map(|value| usize::try_from(value).map_err(invalid_index))
-            .collect(),
-        TypeDescriptor::Unsigned(_) => data
-            .read_raw::<u64>()
-            .map_err(hdf_error)?
-            .into_iter()
-            .map(|value| usize::try_from(value).map_err(invalid_index))
-            .collect(),
-        _ => Err(Error::invalid("H5AD sparse indices must be integers")),
-    }
 }
 
 fn shape_attr(group: &Group) -> Result<[usize; 2]> {

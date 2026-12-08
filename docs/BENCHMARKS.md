@@ -157,6 +157,33 @@ All four marker tables matched byte for byte. The native-index build was
 faster in both pairs. The baseline varied by 89 ms between runs, so the
 measured differences are specific to these runs.
 
+## 10x HDF5 and H5AD loading
+
+The `load` command was timed with release builds before (`ba60dd7`) and
+after switching HDF5 input to native CSC buffers. The runs used the same
+host, Rust version, core affinity, and reverse run order as above. Each
+build loaded each file twice.
+
+The gzip-compressed sparse fixtures encode the same synthetic matrix with
+1,000,000 cells, 2,000 genes, and 8,000,000 entries. Counts use `u64`. The
+10x file stores `u32` indices and offsets, and the H5AD files store signed
+32-bit indices and offsets. The dense `f32` H5AD fixture uses the first
+20,000 cells and has 160,000 nonzeros. Sparse H5AD loads used
+`--expression-scale raw-integer`.
+
+| Input | Wall before (s) | Wall after (s) | Peak RSS before (KiB) | Peak RSS after (KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| 10x HDF5 | 0.480-0.495 | 0.4511-0.4514 | 258,172 | 227,412 |
+| H5AD CSR | 0.753-0.757 | 0.736-0.740 | 260,492 | 229,100 |
+| H5AD CSC | 1.049-1.096 | 0.990-1.005 | 361,876 | 299,520 |
+| H5AD dense | 0.428-0.446 | 0.403-0.407 | 23,888 | 21,072 |
+
+10x HDF5 and H5AD CSR can reuse the loaded index buffers as cell columns
+after canonicalization. H5AD CSC transposes directly into native buffers,
+and dense H5AD assembles them while reading blocks. Both builds produced
+identical `load` summaries for each file. The interoperability tests
+separately verify exact integer counts after export.
+
 ## Scientific reference checks
 
 The CI reference job pins AnnData 0.12.10 and Scanpy 1.11.5 to the project's

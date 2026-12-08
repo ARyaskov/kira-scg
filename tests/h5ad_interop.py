@@ -162,7 +162,7 @@ def test_independent_input(binary):
     with TemporaryDirectory() as directory:
         out = Path(directory)
         fixture = out / "independent.h5ad"
-        exact = 2**40 + 1
+        exact = 2**54 + 1
         cells = pd.DataFrame(
             {
                 "cluster": pd.Categorical(["B", None, "A"], categories=["B", "A"], ordered=True),
@@ -179,6 +179,11 @@ def test_independent_input(binary):
         )
         counts = np.array([[exact, 0], [0, 2], [3, 0]], dtype=np.uint64)
         data.layers["counts"] = sparse.csr_matrix(counts)
+        data.layers["signed_csc"] = sparse.csc_matrix(
+            (np.array([3, 0, exact - 1, 1, 2], dtype=np.int64), [2, 1, 0, 0, 1], [0, 4, 5]),
+            shape=counts.shape,
+        )
+        data.layers["dense_counts"] = counts
         data.layers["dense"] = np.array([[0, 1.3], [0, 0], [3.6, 1.0]])
         data.raw = anndata.AnnData(
             sparse.csr_matrix(np.array([[1, 0, 0], [0, 1, 0], [2, 1, 9]], dtype=np.int64)),
@@ -213,6 +218,8 @@ def test_independent_input(binary):
         for layer, scale, matrix, names in (
             ("X", "raw-real", data.X.toarray(), genes.index.tolist()),
             ("layers/dense", "raw-real", data.layers["dense"], genes.index.tolist()),
+            ("layers/signed_csc", "raw-integer", counts, genes.index.tolist()),
+            ("layers/dense_counts", "raw-integer", counts, genes.index.tolist()),
             ("raw", "raw-integer", data.raw.X.toarray(), data.raw.var_names.tolist()),
         ):
             output = out / f"expression-{layer.replace('/', '_')}.h5ad"
@@ -264,6 +271,9 @@ def test_independent_input(binary):
             ("invalid-categories", b"invalid categorical dictionary or code"),
             ("short-numeric-column", b"incorrect length"),
             ("negative-expression", b"non-negative"),
+            ("wide-index", b"out of range"),
+            ("negative-pointer", b"out of range"),
+            ("underflow-expression", b"within f32 range"),
         ):
             malformed = out / f"{issue}.h5ad"
             shutil.copyfile(fixture, malformed)
@@ -278,6 +288,15 @@ def test_independent_input(binary):
                     score.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0"})
                 if issue == "negative-expression":
                     file["X/data"][0] = -1
+                if issue == "wide-index":
+                    indices = file["X/indices"][:].astype(np.uint64)
+                    indices[0] = 2**32
+                    del file["X/indices"]
+                    file["X/indices"] = indices
+                if issue == "negative-pointer":
+                    file["X/indptr"][1] = -1
+                if issue == "underflow-expression":
+                    file["X/data"][0] = 1e-100
             rejected = subprocess.run(
                 [binary, "load", "--input", malformed, "--out", out / "bad.json"],
                 capture_output=True,
