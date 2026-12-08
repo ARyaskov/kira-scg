@@ -31,7 +31,7 @@ pub fn export_h5ad(path: &Path, result: &QcResult) -> Result<()> {
         write_matrices(&file, result)?;
         write_obs(&file, dataset, &result.cell_qc)?;
         write_var(&file, dataset, &result.gene_qc, result.hvg.as_ref())?;
-        write_uns(&file, &result.summary)?;
+        write_uns(&file, &result.summary, dataset)?;
         if let Some(pca) = &result.pca {
             write_pca(&file, dataset, pca)?;
         }
@@ -356,7 +356,7 @@ fn write_matrix(
     set_encoding(&data, "array", "0.2.0")
 }
 
-fn write_uns(file: &hdf5::File, summary: &QcSummary) -> Result<()> {
+fn write_uns(file: &hdf5::File, summary: &QcSummary, dataset: &Dataset) -> Result<()> {
     let uns = file
         .create_group("uns")
         .map_err(|e| Error::hdf5("uns/group", e))?;
@@ -366,6 +366,9 @@ fn write_uns(file: &hdf5::File, summary: &QcSummary) -> Result<()> {
         .map_err(|e| Error::hdf5("uns/kira_scg", e))?;
     set_encoding(&ks, "dict", "0.1.0")?;
 
+    let scale = serde_json::to_string(&dataset.expression().scale)
+        .map_err(|error| Error::invalid(format!("cannot serialize expression scale: {error}")))?;
+    write_string_dataset_scalar(&ks, "expression_scale", &scale)?;
     write_string_dataset_scalar(&ks, "tool_version", summary.tool_version)?;
     write_dataset_scalar(&ks, "threads", summary.threads as u64)?;
     let qc = ks

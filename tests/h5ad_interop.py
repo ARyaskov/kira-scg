@@ -9,6 +9,8 @@ from tempfile import TemporaryDirectory
 import h5py
 import anndata
 import numpy as np
+import pandas as pd
+from scipy import sparse
 
 
 def main(binary):
@@ -42,6 +44,13 @@ def main(binary):
             data.X.toarray(), np.log1p(counts * (10000 / counts.sum(axis=1, keepdims=True))),
             rtol=1e-6,
         )
+
+        roundtrip = out / "roundtrip.json"
+        subprocess.run([binary, "load", "--input", h5ad, "--out", roundtrip], check=True)
+        summary = json.loads(roundtrip.read_text())
+        assert summary["expression"]["scale"]["kind"] == "log1p_normalized"
+        assert summary["expression"]["source_matrix"] == "X"
+        assert not summary["exact_integer_expression"]
 
         previous = h5ad.read_bytes()
         alias_dir = out / "alias"
@@ -148,5 +157,85 @@ def main(binary):
         assert not (out / "invalid.json").exists()
 
 
+def test_independent_input(binary):
+    with TemporaryDirectory() as directory:
+        out = Path(directory)
+        fixture = out / "independent.h5ad"
+        exact = 2**40 + 1
+        cells = pd.DataFrame(
+            {
+                "cluster": pd.Categorical(["B", None, "A"], categories=["B", "A"], ordered=True),
+                "score": [1.5, np.nan, 2.5],
+            },
+            index=["c1", "c2", "c3"],
+        )
+        genes = pd.DataFrame({"gene_name": ["Gene 1", "Gene 2"]}, index=["g1", "g2"])
+        data = anndata.AnnData(
+            sparse.csc_matrix(np.array([[0, 1.0], [2.0, 0], [1.5, 0]])),
+            obs=cells,
+            var=genes,
+        )
+        counts = np.array([[exact, 0], [0, 2], [3, 0]], dtype=np.uint64)
+        data.layers["counts"] = sparse.csr_matrix(counts)
+        data.layers["dense"] = np.array([[0, 1.3], [0, 0], [3.6, 1.0]])
+        data.raw = anndata.AnnData(
+            sparse.csr_matrix(np.array([[1, 0, 0], [0, 1, 0], [2, 1, 9]], dtype=np.int64)),
+            obs=pd.DataFrame(index=cells.index),
+            var=pd.DataFrame(index=["g2", "g1", "raw_only"]),
+        )
+        data.write_h5ad(fixture)
+
+        for layer, features, nnz, scale, integer in (
+            ("X", 2, 3, "unknown", False),
+            ("counts", 2, 3, "raw_integer_counts", True),
+            ("layers/dense", 2, 3, "unknown", False),
+            ("raw", 3, 5, "unknown", True),
+        ):
+            report = out / f"{layer.replace('/', '_')}.json"
+            subprocess.run(
+                [binary, "load", "--input", fixture, "--layer", layer, "--out", report],
+                check=True,
+            )
+            summary = json.loads(report.read_text())
+            assert (summary["n_cells"], summary["n_genes"], summary["nnz"]) == (3, features, nnz)
+            assert summary["expression"]["scale"]["kind"] == scale
+            assert summary["exact_integer_expression"] == integer
+
+        invalid = subprocess.run(
+            [binary, "qc", "--input", fixture, "--out", out / "rejected.json"],
+            capture_output=True,
+        )
+        assert invalid.returncode != 0
+        assert b"count-based QC requires raw count expression" in invalid.stderr
+
+        exported = out / "roundtrip.h5ad"
+        subprocess.run(
+            [
+                binary, "qc", "--input", fixture, "--layer", "counts", "--min-genes", "1",
+                "--min-cells", "1", "--max-mt", "1", "--out", out / "qc.json",
+                "--export-h5ad", exported,
+            ],
+            check=True,
+        )
+        reloaded = anndata.read_h5ad(exported)
+        np.testing.assert_array_equal(reloaded.X.toarray(), counts)
+        assert reloaded.obs["cluster"].cat.categories.tolist() == ["B", "A"]
+        assert reloaded.obs["cluster"].cat.codes.tolist() == [0, -1, 1]
+        assert reloaded.obs["cluster"].cat.ordered
+        np.testing.assert_equal(reloaded.obs["score"].to_numpy(), [1.5, np.nan, 2.5])
+        assert reloaded.var["gene_name"].tolist() == ["Gene 1", "Gene 2"]
+
+        with h5py.File(fixture, "r+") as file:
+            file["X/indices"][0] = 3
+        rejected = subprocess.run(
+            [binary, "load", "--input", fixture, "--out", out / "bad.json"],
+            capture_output=True,
+        )
+        assert rejected.returncode != 0
+        assert b"invalid H5AD sparse pointers" in rejected.stderr
+        assert not (out / "bad.json").exists()
+
+
 if __name__ == "__main__":
     main(sys.argv[1])
+    test_independent_input(sys.argv[1])

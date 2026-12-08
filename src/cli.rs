@@ -20,6 +20,8 @@ pub enum Command {
     Load {
         #[arg(long)]
         input: PathBuf,
+        #[command(flatten)]
+        expression: ExpressionArgs,
         #[arg(long)]
         out: PathBuf,
         #[arg(long)]
@@ -28,6 +30,8 @@ pub enum Command {
     Qc {
         #[arg(long)]
         input: PathBuf,
+        #[command(flatten)]
+        expression: ExpressionArgs,
         #[arg(long)]
         out: PathBuf,
         #[arg(long)]
@@ -74,6 +78,74 @@ pub enum Command {
         #[arg(long)]
         threads: Option<usize>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct ExpressionArgs {
+    /// AnnData matrix to read: X, counts, layers/<name>, or raw.
+    #[arg(long)]
+    pub layer: Option<String>,
+    /// Declare the scale of the selected AnnData matrix.
+    #[arg(long, value_enum)]
+    pub expression_scale: Option<ExpressionScaleCli>,
+    /// Logarithm base of imported log1p expression. Defaults to natural log.
+    #[arg(long, requires = "expression_scale")]
+    pub log_base: Option<f64>,
+    /// Library-size target of imported normalized expression, when known.
+    #[arg(long, requires = "expression_scale")]
+    pub expression_scale_factor: Option<f64>,
+}
+
+impl ExpressionArgs {
+    pub fn options(&self) -> crate::Result<crate::input::InputOptions<'_>> {
+        use crate::types::ExpressionScale;
+
+        let factor = self.expression_scale_factor;
+        if self.log_base.is_some()
+            && !matches!(self.expression_scale, Some(ExpressionScaleCli::Log1p))
+        {
+            return Err(crate::Error::invalid(
+                "--log-base requires log1p expression",
+            ));
+        }
+        if factor.is_some()
+            && !matches!(
+                self.expression_scale,
+                Some(ExpressionScaleCli::Log1p | ExpressionScaleCli::LibrarySize)
+            )
+        {
+            return Err(crate::Error::invalid(
+                "--expression-scale-factor requires normalized expression",
+            ));
+        }
+        let expression_scale = self.expression_scale.map(|scale| match scale {
+            ExpressionScaleCli::RawInteger => ExpressionScale::RawIntegerCounts,
+            ExpressionScaleCli::RawReal => ExpressionScale::RawRealCounts,
+            ExpressionScaleCli::LibrarySize => ExpressionScale::LibrarySizeNormalized {
+                scale_factor: factor,
+            },
+            ExpressionScaleCli::Log1p => ExpressionScale::Log1pNormalized {
+                scale_factor: factor,
+                log_base: self.log_base.unwrap_or(std::f64::consts::E),
+            },
+            ExpressionScaleCli::Transformed => ExpressionScale::OtherTransformed,
+            ExpressionScaleCli::Unknown => ExpressionScale::Unknown,
+        });
+        Ok(crate::input::InputOptions {
+            layer: self.layer.as_deref(),
+            expression_scale,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ExpressionScaleCli {
+    RawInteger,
+    RawReal,
+    LibrarySize,
+    Log1p,
+    Transformed,
+    Unknown,
 }
 
 #[derive(Debug, Args)]

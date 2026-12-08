@@ -9,7 +9,7 @@ use kira_scg::error::{Error, Result};
 use kira_scg::export::export_h5ad;
 use kira_scg::filter::FilterConfig;
 use kira_scg::hvg::HVGMode;
-use kira_scg::input::{SummaryFiles, load};
+use kira_scg::input::{SummaryFiles, load_with_options};
 use kira_scg::normalize::NormalizeConfig;
 use kira_scg::output::{check_distinct_outputs, check_input_output, write_atomic};
 use kira_scg::pca::PCAConfig;
@@ -23,16 +23,18 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Load {
             input,
+            expression,
             out,
             threads,
         } => {
             validate_threads(threads)?;
-            let result = load(&input)?;
+            let result = load_with_options(&input, expression.options()?)?;
             validate_outputs(&result.summary.files, &out)?;
             write_summary(&out, &result.summary)?;
         }
         Command::Qc {
             input,
+            expression,
             out,
             export_h5ad: export_h5ad_path,
             cell_qc_tsv,
@@ -113,7 +115,7 @@ fn main() -> Result<()> {
             plan.validate()?;
 
             let t_load = Instant::now();
-            let mut loaded = load(&input)?;
+            let mut loaded = load_with_options(&input, expression.options()?)?;
             for path in outputs {
                 validate_outputs(&loaded.summary.files, path)?;
             }

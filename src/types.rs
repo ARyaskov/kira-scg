@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kira_scio::SoaCscMatrix;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::metadata::{self, CellMetadata, ImportOptions, MatchReport};
 use crate::{Error, Result};
@@ -33,7 +33,7 @@ pub struct Cell {
 }
 
 /// Interpretation of the active expression matrix.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExpressionScale {
     RawIntegerCounts,
@@ -65,7 +65,7 @@ impl ExpressionScale {
         self != Self::Unknown
     }
 
-    fn validate(self) -> Result<()> {
+    pub(crate) fn validate(self) -> Result<()> {
         let factor = match self {
             Self::LibrarySizeNormalized { scale_factor } => scale_factor,
             Self::Log1pNormalized {
@@ -112,9 +112,10 @@ pub enum RawCounts<'a> {
 #[derive(Debug)]
 pub struct Dataset {
     matrix: SoaCscMatrix,
-    integer_counts: Option<Vec<u64>>,
+    integer_values: Option<Vec<u64>>,
     expression: ExpressionProvenance,
     cell_metadata: CellMetadata,
+    feature_metadata: CellMetadata,
     genes: Vec<Gene>,
     cells: Vec<Cell>,
 }
@@ -168,10 +169,11 @@ impl Dataset {
         )?;
         Ok(Self::from_filtered(DatasetParts {
             cell_metadata: CellMetadata::new(cells.len()),
+            feature_metadata: CellMetadata::new(genes.len()),
             matrix,
             genes,
             cells,
-            integer_counts: None,
+            integer_values: None,
             expression: ExpressionProvenance {
                 scale,
                 source_matrix: None,
@@ -185,11 +187,22 @@ impl Dataset {
     }
 
     /// Build a dataset from exact source counts, canonicalizing and summing in u64.
-    pub fn new_integer(
+    pub fn new_integer(input: CscInput<u64>, genes: Vec<Gene>, cells: Vec<Cell>) -> Result<Self> {
+        Self::new_integer_expression(input, genes, cells, ExpressionScale::RawIntegerCounts)
+    }
+
+    pub(crate) fn new_integer_expression(
         mut input: CscInput<u64>,
         genes: Vec<Gene>,
         cells: Vec<Cell>,
+        scale: ExpressionScale,
     ) -> Result<Self> {
+        scale.validate()?;
+        if scale == ExpressionScale::RawRealCounts {
+            return Err(Error::invalid(
+                "integer expression requires an integer count declaration or a non-count scale",
+            ));
+        }
         if genes.len() != input.n_genes || cells.len() != input.n_cells {
             return Err(Error::invalid("CSC dimensions and metadata lengths differ"));
         }
@@ -216,21 +229,41 @@ impl Dataset {
         };
         Ok(Self::from_filtered(DatasetParts {
             cell_metadata: CellMetadata::new(cells.len()),
+            feature_metadata: CellMetadata::new(genes.len()),
             matrix,
             genes,
             cells,
-            integer_counts: Some(input.values),
+            integer_values: Some(input.values),
             expression: ExpressionProvenance {
-                scale: ExpressionScale::RawIntegerCounts,
+                scale,
                 source_matrix: None,
-                count_provenance: CountProvenance::IntegerEncoded,
+                count_provenance: if scale.is_raw() {
+                    CountProvenance::IntegerEncoded
+                } else {
+                    CountProvenance::Unavailable
+                },
             },
         }))
     }
 
     /// Exact source counts aligned to the matrix indices, when loaded from integer input.
     pub fn integer_counts(&self) -> Option<&[u64]> {
-        self.integer_counts.as_deref()
+        if self.expression.count_provenance == CountProvenance::IntegerEncoded {
+            self.integer_values.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Exact integer values in the active expression matrix, regardless of count semantics.
+    pub fn integer_expression(&self) -> Option<&[u64]> {
+        if self.expression.scale == ExpressionScale::RawIntegerCounts
+            || self.expression.count_provenance == CountProvenance::Unavailable
+        {
+            self.integer_values.as_deref()
+        } else {
+            None
+        }
     }
 
     pub fn expression(&self) -> &ExpressionProvenance {
@@ -260,7 +293,7 @@ impl Dataset {
     }
 
     pub(crate) fn discard_integer_counts(&mut self) {
-        self.integer_counts = None;
+        self.integer_values = None;
     }
 
     pub fn matrix(&self) -> &SoaCscMatrix {
@@ -283,6 +316,21 @@ impl Dataset {
         &self.cell_metadata
     }
 
+    pub fn feature_metadata(&self) -> &CellMetadata {
+        &self.feature_metadata
+    }
+
+    #[cfg(feature = "hdf5-io")]
+    pub(crate) fn attach_axis_metadata(
+        &mut self,
+        obs: CellMetadata,
+        var: CellMetadata,
+    ) -> Result<()> {
+        self.cell_metadata.merge(obs)?;
+        self.feature_metadata.merge(var)?;
+        Ok(())
+    }
+
     /// Join a CSV or TSV by barcode and reject columns already present in the dataset.
     pub fn import_cell_metadata(
         &mut self,
@@ -295,7 +343,7 @@ impl Dataset {
     }
 
     pub(crate) fn normalization_input(&mut self) -> (&mut SoaCscMatrix, Option<&[u64]>) {
-        (&mut self.matrix, self.integer_counts.as_deref())
+        (&mut self.matrix, self.integer_values.as_deref())
     }
 
     pub(crate) fn into_parts(self) -> DatasetParts {
@@ -303,9 +351,10 @@ impl Dataset {
             matrix: self.matrix,
             genes: self.genes,
             cells: self.cells,
-            integer_counts: self.integer_counts,
+            integer_values: self.integer_values,
             expression: self.expression,
             cell_metadata: self.cell_metadata,
+            feature_metadata: self.feature_metadata,
         }
     }
 
@@ -314,9 +363,10 @@ impl Dataset {
             matrix: parts.matrix,
             genes: parts.genes,
             cells: parts.cells,
-            integer_counts: parts.integer_counts,
+            integer_values: parts.integer_values,
             expression: parts.expression,
             cell_metadata: parts.cell_metadata,
+            feature_metadata: parts.feature_metadata,
         }
     }
 
@@ -340,9 +390,10 @@ pub(crate) struct DatasetParts {
     pub matrix: SoaCscMatrix,
     pub genes: Vec<Gene>,
     pub cells: Vec<Cell>,
-    pub integer_counts: Option<Vec<u64>>,
+    pub integer_values: Option<Vec<u64>>,
     pub expression: ExpressionProvenance,
     pub cell_metadata: CellMetadata,
+    pub feature_metadata: CellMetadata,
 }
 
 /// Gene-by-cell CSC input buffers, validated when constructing a dataset.

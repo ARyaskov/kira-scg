@@ -420,6 +420,15 @@ fn qc_exports_categorical_metadata_and_rejects_reserved_columns() {
         ["A", "B"]
     );
     file.close().unwrap();
+    let roundtrip = kira_scg::input::load(&output).unwrap().dataset;
+    assert_eq!(roundtrip.expression().source_matrix.as_deref(), Some("X"));
+    assert_eq!(roundtrip.integer_counts(), roundtrip.integer_expression());
+    assert!(roundtrip.integer_counts().is_some());
+    let groups = roundtrip.cell_metadata().group_by(&["cluster"], 1).unwrap();
+    assert_eq!(
+        groups.iter().collect::<Vec<_>>(),
+        [Some(0), None, Some(0), Some(1)]
+    );
     let original = fs::read(&output).unwrap();
     let process = annotate("total_counts");
     assert!(!process.status.success());

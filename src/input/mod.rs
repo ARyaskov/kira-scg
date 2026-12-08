@@ -5,11 +5,18 @@ use std::path::{Path, PathBuf};
 use kira_scio::{discover, open_maybe_gz_existing};
 use serde::{Serialize, Serializer};
 
-use crate::types::{Cell, CscInput, Dataset, Gene, RNA_FEATURE_TYPE, is_mitochondrial};
+use crate::types::{
+    Cell, CscInput, Dataset, ExpressionProvenance, ExpressionScale, Gene, RNA_FEATURE_TYPE,
+    is_mitochondrial,
+};
 use crate::{Error, Result};
 
 #[cfg(feature = "hdf5-io")]
+mod anndata;
+#[cfg(feature = "hdf5-io")]
 mod cell_ranger;
+#[cfg(feature = "hdf5-io")]
+mod hdf5_strings;
 
 enum InputMatrix {
     Integer(CscInput<u64>),
@@ -34,6 +41,10 @@ pub struct Summary {
     pub matrix_market: Option<MatrixMarketSummary>,
     pub duplicates_handling: &'static str,
     pub col_sorted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expression: Option<ExpressionProvenance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_integer_expression: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,7 +99,35 @@ pub struct MatrixMarketSummary {
     pub reported_nnz: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InputOptions<'a> {
+    pub layer: Option<&'a str>,
+    pub expression_scale: Option<ExpressionScale>,
+}
+
 pub fn load(path: &Path) -> Result<DatasetAndSummary> {
+    load_with_options(path, InputOptions::default())
+}
+
+pub fn load_with_options(path: &Path, options: InputOptions<'_>) -> Result<DatasetAndSummary> {
+    let h5ad = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("h5ad"));
+    if h5ad {
+        #[cfg(feature = "hdf5-io")]
+        return anndata::load(path, options);
+        #[cfg(not(feature = "hdf5-io"))]
+        return Err(Error::FeatureDisabled {
+            feature: "hdf5-io",
+            path: path.to_path_buf(),
+        });
+    }
+    if options.layer.is_some() || options.expression_scale.is_some() {
+        return Err(Error::invalid(
+            "layer and expression scale options require AnnData H5AD input",
+        ));
+    }
     if path.is_file() {
         #[cfg(feature = "hdf5-io")]
         return cell_ranger::load(path);
@@ -313,6 +352,20 @@ fn finish(
     genes: Vec<Gene>,
     cells: Vec<Cell>,
 ) -> Result<DatasetAndSummary> {
+    validate_axes(&genes, &cells)?;
+    let mut dataset = match matrix {
+        InputMatrix::Integer(matrix) => Dataset::new_integer(matrix, genes, cells)?,
+        InputMatrix::Real(matrix) => Dataset::new(matrix.into(), genes, cells)?,
+    };
+    dataset.set_source_matrix(if matrix_market.is_some() {
+        "matrix.mtx"
+    } else {
+        "/matrix"
+    });
+    Ok(summarize(path, input_format, files, matrix_market, dataset))
+}
+
+fn validate_axes(genes: &[Gene], cells: &[Cell]) -> Result<()> {
     let mut feature_ids = HashSet::with_capacity(genes.len());
     if genes
         .iter()
@@ -330,15 +383,16 @@ fn finish(
         return Err(Error::invalid("barcodes must be non-empty and unique"));
     }
 
-    let mut dataset = match matrix {
-        InputMatrix::Integer(matrix) => Dataset::new_integer(matrix, genes, cells)?,
-        InputMatrix::Real(matrix) => Dataset::new(matrix.into(), genes, cells)?,
-    };
-    dataset.set_source_matrix(if matrix_market.is_some() {
-        "matrix.mtx"
-    } else {
-        "/matrix"
-    });
+    Ok(())
+}
+
+fn summarize(
+    path: &Path,
+    input_format: &'static str,
+    files: SummaryFiles,
+    matrix_market: Option<MatrixMarketSummary>,
+    dataset: Dataset,
+) -> DatasetAndSummary {
     let non_rna_features = dataset.genes().iter().filter(|gene| !gene.is_rna()).count();
     let summary = Summary {
         input_dir: path.to_string_lossy().into_owned(),
@@ -351,6 +405,9 @@ fn finish(
         matrix_market,
         duplicates_handling: "sum",
         col_sorted: true,
+        expression: (input_format == "h5ad").then(|| dataset.expression().clone()),
+        exact_integer_expression: (input_format == "h5ad")
+            .then(|| dataset.integer_expression().is_some()),
     };
-    Ok(DatasetAndSummary { dataset, summary })
+    DatasetAndSummary { dataset, summary }
 }

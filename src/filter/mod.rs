@@ -60,9 +60,10 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
         matrix,
         genes,
         cells,
-        integer_counts,
+        integer_values,
         expression,
         cell_metadata,
+        feature_metadata,
     } = dataset.into_parts();
     let mut new_n_genes = 0;
     let gene_map: Vec<_> = keep_gene
@@ -134,7 +135,7 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
     #[cfg(not(feature = "threads"))]
     windows.into_iter().for_each(fill);
 
-    let integer_counts = integer_counts.map(|mut counts| {
+    let integer_values = integer_values.map(|mut counts| {
         let mut next = 0;
         // Selected positions retain their original order, so compaction can reuse the buffer.
         for &cell in &old_cells {
@@ -167,10 +168,11 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
         .collect();
     Ok(Dataset::from_filtered(DatasetParts {
         cell_metadata: cell_metadata.filter(keep_cell, old_cells.len()),
+        feature_metadata: feature_metadata.filter(keep_gene, new_n_genes),
         matrix,
         genes,
         cells,
-        integer_counts,
+        integer_values,
         expression,
     }))
 }
