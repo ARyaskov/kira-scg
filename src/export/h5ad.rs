@@ -5,11 +5,21 @@ use hdf5::types::VarLenUnicode;
 
 use crate::error::{Error, Result};
 use crate::hvg::HVGResult;
+use crate::metadata::Column;
 use crate::output::write_atomic;
 use crate::pca::PCAResult;
 use crate::pipeline::{QcResult, QcSummary};
 use crate::qc::{CellQC, GeneQC};
 use crate::types::Dataset;
+
+const OBS_QC_COLUMNS: &[&str] = &[
+    "n_counts",
+    "n_genes",
+    "pct_mt",
+    "total_counts",
+    "n_genes_by_counts",
+    "pct_counts_mt",
+];
 
 /// Write a Scanpy-compatible `.h5ad`. Overwrites any existing file at `path`.
 pub fn export_h5ad(path: &Path, result: &QcResult) -> Result<()> {
@@ -31,6 +41,13 @@ pub fn export_h5ad(path: &Path, result: &QcResult) -> Result<()> {
 
 fn validate_result(result: &QcResult) -> Result<()> {
     let dataset = &result.dataset;
+    for (name, _) in dataset.cell_metadata().columns() {
+        if name == "_index" || OBS_QC_COLUMNS.contains(&name) {
+            return Err(Error::invalid(format!(
+                "cell metadata column {name} conflicts with H5AD export"
+            )));
+        }
+    }
     let cells = dataset.n_cells();
     let genes = dataset.n_genes();
     let qc = &result.cell_qc;
@@ -215,14 +232,28 @@ fn write_obs(file: &hdf5::File, dataset: &Dataset, cell_qc: &CellQC) -> Result<(
         .map(|fraction| fraction * 100.0)
         .collect();
     write_dataset(&obs, "pct_counts_mt", &mt_percentage)?;
-    let obs_columns = checked_strings([
-        "n_counts",
-        "n_genes",
-        "pct_mt",
-        "total_counts",
-        "n_genes_by_counts",
-        "pct_counts_mt",
-    ])?;
+    let mut columns = OBS_QC_COLUMNS.to_vec();
+    for (name, column) in dataset.cell_metadata().columns() {
+        columns.push(name);
+        match column {
+            Column::Categorical(values) => {
+                let group = obs
+                    .create_group(name)
+                    .map_err(|e| Error::hdf5("obs categorical", e))?;
+                set_encoding(&group, "categorical", "0.2.0")?;
+                group
+                    .new_attr::<bool>()
+                    .create("ordered")
+                    .and_then(|attr| attr.write_scalar(&values.ordered()))
+                    .map_err(|e| Error::hdf5("obs categorical", e))?;
+                write_dataset(&group, "codes", values.codes())?;
+                let categories = checked_strings(values.categories().iter().map(String::as_str))?;
+                write_string_vec(&group, "categories", &categories)?;
+            }
+            Column::Numeric(values) => write_dataset(&obs, name, values)?,
+        }
+    }
+    let obs_columns = checked_strings(columns)?;
     write_group_attr_strings(&obs, "column-order", &obs_columns)?;
     set_encoding(&obs, "dataframe", "0.2.0")?;
     Ok(())

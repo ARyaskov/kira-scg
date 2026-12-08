@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::error::{Error, Result};
 use crate::filter::{FilterConfig, FilterOrder, build_cell_mask, build_gene_mask, filter_dataset};
 use crate::hvg::{HVGMode, HVGResult, run_hvg};
+use crate::metadata::MatchReport;
 use crate::normalize::{NormalizeConfig, log_normalize_with_counts};
 use crate::pca::{PCAConfig, PCAResult, run_pca};
 use crate::qc::{
@@ -67,6 +68,8 @@ pub struct QcSummary {
     pub export: Option<ExportSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cell_qc_tsv: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_match: Option<MatchReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -420,6 +423,7 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
         pca: pca_summary,
         export: None,
         cell_qc_tsv: None,
+        metadata_match: None,
     };
     log_step("total", overall, "");
 

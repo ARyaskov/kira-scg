@@ -4,6 +4,7 @@ pub mod export;
 pub mod filter;
 pub mod hvg;
 pub mod input;
+pub mod metadata;
 pub mod normalize;
 pub mod output;
 pub mod pca;

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::filter::FilterOrder;
 
@@ -44,6 +44,8 @@ pub enum Command {
         /// Calculate gene thresholds before filtering or only on retained cells.
         #[arg(long, value_enum, default_value_t = FilterOrder::Simultaneous)]
         filter_order: FilterOrder,
+        #[command(flatten)]
+        metadata_args: MetadataArgs,
         /// One mitochondrial gene identifier or symbol per line.
         #[arg(long)]
         mito_genes: Option<PathBuf>,
@@ -72,6 +74,42 @@ pub enum Command {
         #[arg(long)]
         threads: Option<usize>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct MetadataArgs {
+    /// Cell annotations with a barcode column, in CSV or TSV format.
+    #[arg(long)]
+    pub metadata: Option<PathBuf>,
+    /// Allow missing dataset barcodes and extra metadata barcodes.
+    #[arg(long, requires = "metadata")]
+    pub metadata_permissive: bool,
+    /// Comma-separated names of numeric metadata columns.
+    #[arg(long, value_delimiter = ',', requires = "metadata")]
+    pub metadata_numeric: Vec<String>,
+}
+
+impl MetadataArgs {
+    pub fn import(
+        &self,
+        dataset: &mut crate::types::Dataset,
+    ) -> crate::Result<Option<crate::metadata::MatchReport>> {
+        use crate::metadata::{ImportOptions, MatchPolicy};
+
+        let Some(path) = &self.metadata else {
+            return Ok(None);
+        };
+        let numeric: Vec<_> = self.metadata_numeric.iter().map(String::as_str).collect();
+        let options = ImportOptions {
+            matching: if self.metadata_permissive {
+                MatchPolicy::Permissive
+            } else {
+                MatchPolicy::Strict
+            },
+            numeric: &numeric,
+        };
+        dataset.import_cell_metadata(path, &options).map(Some)
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

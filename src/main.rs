@@ -40,6 +40,7 @@ fn main() -> Result<()> {
             min_cells,
             max_mt,
             filter_order,
+            metadata_args,
             mito_genes,
             normalize,
             scale_factor,
@@ -73,8 +74,8 @@ fn main() -> Result<()> {
                 for &previous in &outputs[..index] {
                     check_distinct_outputs(previous, path)?;
                 }
-                if let Some(mito) = &mito_genes {
-                    check_input_output(mito, path)?;
+                for annotation in [&mito_genes, &metadata_args.metadata].into_iter().flatten() {
+                    check_input_output(annotation, path)?;
                 }
             }
             let hvg_mode =
@@ -112,7 +113,7 @@ fn main() -> Result<()> {
             plan.validate()?;
 
             let t_load = Instant::now();
-            let loaded = load(&input)?;
+            let mut loaded = load(&input)?;
             for path in outputs {
                 validate_outputs(&loaded.summary.files, path)?;
             }
@@ -126,7 +127,9 @@ fn main() -> Result<()> {
                     loaded.dataset.nnz()
                 ),
             );
+            let metadata_match = metadata_args.import(&mut loaded.dataset)?;
             let mut result = run(loaded.dataset, &plan)?;
+            result.summary.metadata_match = metadata_match;
             result.summary.input_dir = Some(input.to_string_lossy().into_owned());
 
             if let Some(path) = export_h5ad_path {

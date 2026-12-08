@@ -62,6 +62,7 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
         cells,
         integer_counts,
         expression,
+        cell_metadata,
     } = dataset.into_parts();
     let mut new_n_genes = 0;
     let gene_map: Vec<_> = keep_gene
@@ -165,6 +166,7 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
         .filter_map(|(cell, &keep)| keep.then_some(cell))
         .collect();
     Ok(Dataset::from_filtered(DatasetParts {
+        cell_metadata: cell_metadata.filter(keep_cell, old_cells.len()),
         matrix,
         genes,
         cells,

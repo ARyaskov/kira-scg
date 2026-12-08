@@ -1,8 +1,10 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use kira_scio::SoaCscMatrix;
 use serde::Serialize;
 
+use crate::metadata::{self, CellMetadata, ImportOptions, MatchReport};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone)]
@@ -112,6 +114,7 @@ pub struct Dataset {
     matrix: SoaCscMatrix,
     integer_counts: Option<Vec<u64>>,
     expression: ExpressionProvenance,
+    cell_metadata: CellMetadata,
     genes: Vec<Gene>,
     cells: Vec<Cell>,
 }
@@ -164,6 +167,7 @@ impl Dataset {
             },
         )?;
         Ok(Self::from_filtered(DatasetParts {
+            cell_metadata: CellMetadata::new(cells.len()),
             matrix,
             genes,
             cells,
@@ -211,6 +215,7 @@ impl Dataset {
             values,
         };
         Ok(Self::from_filtered(DatasetParts {
+            cell_metadata: CellMetadata::new(cells.len()),
             matrix,
             genes,
             cells,
@@ -274,6 +279,21 @@ impl Dataset {
         &self.cells
     }
 
+    pub fn cell_metadata(&self) -> &CellMetadata {
+        &self.cell_metadata
+    }
+
+    /// Join a CSV or TSV by barcode and reject columns already present in the dataset.
+    pub fn import_cell_metadata(
+        &mut self,
+        path: &Path,
+        options: &ImportOptions<'_>,
+    ) -> Result<MatchReport> {
+        let (metadata, report) = metadata::read_aligned(path, &self.cells, options)?;
+        self.cell_metadata.merge(metadata)?;
+        Ok(report)
+    }
+
     pub(crate) fn normalization_input(&mut self) -> (&mut SoaCscMatrix, Option<&[u64]>) {
         (&mut self.matrix, self.integer_counts.as_deref())
     }
@@ -285,6 +305,7 @@ impl Dataset {
             cells: self.cells,
             integer_counts: self.integer_counts,
             expression: self.expression,
+            cell_metadata: self.cell_metadata,
         }
     }
 
@@ -295,6 +316,7 @@ impl Dataset {
             cells: parts.cells,
             integer_counts: parts.integer_counts,
             expression: parts.expression,
+            cell_metadata: parts.cell_metadata,
         }
     }
 
@@ -320,6 +342,7 @@ pub(crate) struct DatasetParts {
     pub cells: Vec<Cell>,
     pub integer_counts: Option<Vec<u64>>,
     pub expression: ExpressionProvenance,
+    pub cell_metadata: CellMetadata,
 }
 
 /// Gene-by-cell CSC input buffers, validated when constructing a dataset.

@@ -39,6 +39,7 @@ hdf5 = { version = "0.8", optional = true }
 hdf5-sys = { version = "0.8", features = ["static", "zlib"], optional = true }
 ndarray = { version = "0.15", optional = true }
 faer = { version = "0.22", default-features = false, features = ["std", "linalg"] }
+csv = "1.4.0"
 
 [profile.release]
 opt-level = 3

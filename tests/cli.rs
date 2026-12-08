@@ -305,3 +305,124 @@ fn optional_cell_qc_tsv_records_pre_filter_metrics_and_both_reasons() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("output paths must differ"));
     assert_eq!(fs::read_to_string(&tsv).unwrap(), rows);
 }
+
+#[test]
+fn metadata_join_uses_barcodes_and_keeps_groups_aligned_after_filtering() {
+    use kira_scg::filter::filter_dataset;
+    use kira_scg::metadata::{Column, ImportOptions, MatchPolicy};
+
+    let scratch = scratch();
+    let metadata = scratch.join("metadata.csv");
+    fs::write(
+        &metadata,
+        "barcode,cluster,sample,age\ndirty-4,B,S2,11\ndirty-1,\"A,1\",S1,19\ndirty-2,\"A,1\",S2,\nextra,B,S3,40\n",
+    )
+    .unwrap();
+    let mut dataset = kira_scg::input::load(&fixture()).unwrap().dataset;
+    let error = dataset
+        .import_cell_metadata(&metadata, &ImportOptions::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("1 missing"));
+    assert!(error.to_string().contains("1 unmatched"));
+    let options = ImportOptions {
+        matching: MatchPolicy::Permissive,
+        numeric: &["age"],
+    };
+    let report = dataset.import_cell_metadata(&metadata, &options).unwrap();
+    assert_eq!(report.matched, 3);
+    assert_eq!(report.missing, ["dirty-3"]);
+    assert_eq!(report.unmatched, ["extra"]);
+    assert!(dataset.import_cell_metadata(&metadata, &options).is_err());
+    let annotations = dataset.cell_metadata();
+    let assignments = annotations.group_by(&["cluster", "sample"], 1).unwrap();
+    assert_eq!(
+        assignments.iter().collect::<Vec<_>>(),
+        [Some(0), Some(1), None, Some(2)]
+    );
+    assert_eq!(assignments.groups()[0].labels, ["A,1", "S1"]);
+    assert!(annotations.group_by(&["cluster", "sample"], 2).is_err());
+    assert!(annotations.group_by(&["age"], 1).is_err());
+
+    let subset = filter_dataset(dataset, &[true; 3], &[true, false, false, true]).unwrap();
+    let Some(Column::Numeric(age)) = subset.cell_metadata().column("age") else {
+        panic!("age should be numeric");
+    };
+    assert_eq!(age, &[19.0, 11.0]);
+    let Some(Column::Categorical(cluster)) = subset.cell_metadata().column("cluster") else {
+        panic!("cluster should be categorical");
+    };
+    assert_eq!(cluster.codes(), &[0, 1]);
+    assert_eq!(cluster.categories(), &["A,1", "B"]);
+
+    fs::write(&metadata, "barcode,other\ndirty-1,A\ndirty-1,B\n").unwrap();
+    let mut subset = subset;
+    let error = subset
+        .import_cell_metadata(&metadata, &ImportOptions::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("duplicate metadata barcode"));
+}
+
+#[cfg(feature = "hdf5-io")]
+#[test]
+fn qc_exports_categorical_metadata_and_rejects_reserved_columns() {
+    use hdf5::types::VarLenUnicode;
+
+    let scratch = scratch();
+    let report = scratch.join("summary.json");
+    let output = scratch.join("output.h5ad");
+    let metadata = scratch.join("metadata.tsv");
+    let annotate = |column| {
+        fs::write(
+            &metadata,
+            format!("barcode\t{column}\ncell-4\tB\ncell-2\t\ncell-1\tA\ncell-3\tA\n"),
+        )
+        .unwrap();
+        cli()
+            .args([
+                "qc",
+                "--min-genes",
+                "1",
+                "--min-cells",
+                "1",
+                "--max-mt",
+                "1",
+                "--input",
+            ])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clean_10x"))
+            .arg("--out")
+            .arg(&report)
+            .arg("--export-h5ad")
+            .arg(&output)
+            .arg("--metadata")
+            .arg(&metadata)
+            .output()
+            .unwrap()
+    };
+    let process = annotate("cluster");
+    assert!(process.status.success(), "{process:?}");
+    let file = hdf5::File::open(&output).unwrap();
+    let codes = file
+        .dataset("obs/cluster/codes")
+        .unwrap()
+        .read_raw::<i32>()
+        .unwrap();
+    assert_eq!(codes, [0, -1, 0, 1]);
+    let categories = file
+        .dataset("obs/cluster/categories")
+        .unwrap()
+        .read_raw::<VarLenUnicode>()
+        .unwrap();
+    assert_eq!(
+        categories
+            .iter()
+            .map(VarLenUnicode::as_str)
+            .collect::<Vec<_>>(),
+        ["A", "B"]
+    );
+    file.close().unwrap();
+    let original = fs::read(&output).unwrap();
+    let process = annotate("total_counts");
+    assert!(!process.status.success());
+    assert!(String::from_utf8_lossy(&process.stderr).contains("conflicts with H5AD export"));
+    assert_eq!(fs::read(&output).unwrap(), original);
+}
