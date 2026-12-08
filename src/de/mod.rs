@@ -1,0 +1,301 @@
+//! Sparse group statistics and differential expression.
+
+use serde::Serialize;
+
+use crate::metadata::GroupAssignments;
+use crate::stats::{GeneIndex, Moments};
+use crate::types::{Dataset, ExpressionScale};
+use crate::{Error, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Comparison {
+    pub group: usize,
+    /// None denotes all other assigned cells.
+    pub reference: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Contrasts {
+    Pairwise { group: usize, reference: usize },
+    OneVsRest { group: usize },
+    AllVsRest,
+}
+
+impl Contrasts {
+    pub fn comparisons(self, groups: &GroupAssignments) -> Result<Vec<Comparison>> {
+        let count = groups.groups().len();
+        if count < 2 {
+            return Err(Error::invalid(
+                "a contrast requires at least two nonempty groups",
+            ));
+        }
+        let comparisons = match self {
+            Self::Pairwise { group, reference }
+                if group < count && reference < count && group != reference =>
+            {
+                vec![Comparison {
+                    group,
+                    reference: Some(reference),
+                }]
+            }
+            Self::OneVsRest { group } if group < count => vec![Comparison {
+                group,
+                reference: None,
+            }],
+            Self::AllVsRest => (0..count)
+                .map(|group| Comparison {
+                    group,
+                    reference: None,
+                })
+                .collect(),
+            _ => {
+                return Err(Error::invalid(
+                    "contrast contains an invalid group or reference",
+                ));
+            }
+        };
+        Ok(comparisons)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoldChange {
+    /// Back-transform the group mean of logged values, then add the pseudocount.
+    Scanpy,
+    /// Average back-transformed values, adding the pseudocount to each group sum.
+    Seurat,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct EffectConfig {
+    pub convention: FoldChange,
+    pub pseudocount: f64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct GroupStatistics {
+    pub size: usize,
+    pub expressing: usize,
+    pub mean: f64,
+    pub sample_variance: Option<f64>,
+    pub detected_fraction: f64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct GeneEffect {
+    pub comparison: Comparison,
+    pub group: GroupStatistics,
+    pub reference: GroupStatistics,
+    pub mean_difference: f64,
+    pub log2_fold_change: Option<f64>,
+}
+
+pub struct DifferentialExpression<'a> {
+    dataset: &'a Dataset,
+    groups: &'a GroupAssignments,
+    index: GeneIndex<'a>,
+}
+
+impl<'a> DifferentialExpression<'a> {
+    /// The assignments must describe the dataset's cell axis in the same order.
+    pub fn new(dataset: &'a Dataset, groups: &'a GroupAssignments) -> Result<Self> {
+        if dataset.n_cells() != groups.n_cells() {
+            return Err(Error::invalid(
+                "group assignments do not match dataset cell count",
+            ));
+        }
+        Ok(Self {
+            dataset,
+            groups,
+            index: GeneIndex::new(dataset)?,
+        })
+    }
+
+    /// Visit each gene in source order, with contrasts in group order.
+    ///
+    /// A single workspace is reused and the result slice is valid for the current
+    /// callback only. If no fold-change configuration is supplied, group statistics
+    /// are available on the stored scale.
+    pub fn for_each_gene(
+        &self,
+        contrasts: Contrasts,
+        fold_change: Option<EffectConfig>,
+        mut visit: impl FnMut(usize, &[GeneEffect]) -> Result<()>,
+    ) -> Result<()> {
+        let comparisons = contrasts.comparisons(self.groups)?;
+        let scale = self.dataset.expression().scale;
+        if let Some(config) = fold_change {
+            if !scale.supports_fold_change() {
+                return Err(Error::invalid(
+                    "fold change requires a known linear or log1p scale",
+                ));
+            }
+            if !config.pseudocount.is_finite() || config.pseudocount <= 0.0 {
+                return Err(Error::invalid(
+                    "fold-change pseudocount must be finite and positive",
+                ));
+            }
+        }
+        let log_factor = match scale {
+            ExpressionScale::Log1pNormalized { log_base, .. } => Some(log_base.ln()),
+            _ => None,
+        };
+        let back_transform =
+            log_factor.filter(|_| fold_change.is_some_and(|c| c.convention == FoldChange::Seurat));
+        let mut work = Workspace::new(self.groups.groups().len(), &comparisons);
+        let mut results = Vec::with_capacity(comparisons.len());
+        for gene in 0..self.dataset.n_genes() {
+            work.populate(self, gene, back_transform);
+            results.clear();
+            for &comparison in &comparisons {
+                let group = work.groups[comparison.group];
+                let reference = match comparison.reference {
+                    Some(id) => work.groups[id],
+                    None => {
+                        let mut prefix = work.prefix[comparison.group];
+                        prefix.merge(work.suffix[comparison.group]);
+                        prefix
+                    }
+                };
+                results.push(GeneEffect {
+                    comparison,
+                    group: group.statistics(),
+                    reference: reference.statistics(),
+                    mean_difference: group.mean() - reference.mean(),
+                    log2_fold_change: fold_change
+                        .map(|config| log_fold_change(group, reference, config, log_factor))
+                        .transpose()?,
+                });
+            }
+            visit(gene, &results)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Accumulator {
+    moments: Moments,
+    expressing: usize,
+    linear_sum: f64,
+}
+
+impl Accumulator {
+    fn merge(&mut self, other: Self) {
+        self.moments.merge(other.moments);
+        self.expressing += other.expressing;
+        self.linear_sum += other.linear_sum;
+    }
+
+    fn mean(self) -> f64 {
+        self.moments.mean().unwrap_or_default()
+    }
+
+    fn statistics(self) -> GroupStatistics {
+        let size = self.moments.count();
+        GroupStatistics {
+            size,
+            expressing: self.expressing,
+            mean: self.mean(),
+            sample_variance: self.moments.sample_variance(),
+            detected_fraction: self.expressing as f64 / size as f64,
+        }
+    }
+}
+
+struct Workspace {
+    groups: Vec<Accumulator>,
+    prefix: Vec<Accumulator>,
+    suffix: Vec<Accumulator>,
+}
+
+impl Workspace {
+    fn new(groups: usize, comparisons: &[Comparison]) -> Self {
+        let rest_count = if comparisons.iter().any(|c| c.reference.is_none()) {
+            groups
+        } else {
+            0
+        };
+        Self {
+            groups: vec![Accumulator::default(); groups],
+            prefix: vec![Accumulator::default(); rest_count],
+            suffix: vec![Accumulator::default(); rest_count],
+        }
+    }
+
+    fn populate(
+        &mut self,
+        analysis: &DifferentialExpression<'_>,
+        gene: usize,
+        back_transform: Option<f64>,
+    ) {
+        self.groups.fill(Accumulator::default());
+        for (cell, value) in analysis.index.values(gene).expect("valid gene index") {
+            if value == 0.0 {
+                continue;
+            }
+            if let Some(group) = analysis.groups.group_of(cell) {
+                let acc = &mut self.groups[group];
+                acc.moments.push(value);
+                acc.linear_sum += match back_transform {
+                    Some(factor) => (value * factor).exp_m1(),
+                    None => value,
+                };
+                acc.expressing += 1;
+            }
+        }
+        for (acc, group) in self.groups.iter_mut().zip(analysis.groups.groups()) {
+            acc.moments = acc
+                .moments
+                .with_zeros(group.size)
+                .expect("one entry per cell");
+        }
+        let mut running = Accumulator::default();
+        for (prefix, &group) in self.prefix.iter_mut().zip(&self.groups) {
+            *prefix = running;
+            running.merge(group);
+        }
+        running = Accumulator::default();
+        for (suffix, &group) in self.suffix.iter_mut().rev().zip(self.groups.iter().rev()) {
+            *suffix = running;
+            running.merge(group);
+        }
+    }
+}
+
+fn log_fold_change(
+    group: Accumulator,
+    reference: Accumulator,
+    config: EffectConfig,
+    log_factor: Option<f64>,
+) -> Result<f64> {
+    let pseudocount = config.pseudocount;
+    let log_mean = |sample: Accumulator| {
+        let n = sample.moments.count() as f64;
+        match config.convention {
+            FoldChange::Scanpy => {
+                let mean = sample.mean();
+                let linear = match log_factor {
+                    Some(factor) => (mean * factor).exp_m1(),
+                    None => mean,
+                };
+                log_sum(linear, pseudocount)
+            }
+            FoldChange::Seurat => log_sum(sample.linear_sum, pseudocount) - n.ln(),
+        }
+    };
+    let value = (log_mean(group) - log_mean(reference)) / std::f64::consts::LN_2;
+    if !value.is_finite() {
+        return Err(Error::invalid(
+            "nonfinite fold change on the declared expression scale",
+        ));
+    }
+    Ok(value)
+}
+
+fn log_sum(a: f64, b: f64) -> f64 {
+    let larger = a.max(b);
+    let smaller = a.min(b);
+    larger.ln() + (smaller / larger).ln_1p()
+}

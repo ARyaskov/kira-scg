@@ -1,0 +1,135 @@
+mod common;
+
+use kira_scg::de::{Contrasts, DifferentialExpression, EffectConfig, FoldChange};
+use kira_scg::metadata::{Categorical, CellMetadata, Column};
+use kira_scg::types::{Cell, Dataset, ExpressionScale, Gene};
+
+fn fixture(scale: ExpressionScale) -> (Dataset, kira_scg::metadata::GroupAssignments) {
+    let log_two = |v: f32| v.ln_1p() / std::f32::consts::LN_2;
+    let matrix = common::build_csc(
+        6,
+        2,
+        &[
+            (0, 0, log_two(3.0)),
+            (2, 0, log_two(1.0)),
+            (4, 0, log_two(7.0)),
+            (5, 0, log_two(1e9)),
+        ],
+    );
+    let genes = (0..2)
+        .map(|i| Gene {
+            id: format!("g{i}").into(),
+            name: format!("g{i}").into(),
+            kind: None,
+            is_mito: false,
+        })
+        .collect();
+    let cells = (0..6)
+        .map(|i| Cell {
+            id: format!("c{i}").into(),
+        })
+        .collect();
+    let dataset = Dataset::new_expression(matrix, genes, cells, scale).unwrap();
+    let mut meta = CellMetadata::new(6);
+    meta.insert(
+        "cluster".into(),
+        Column::Categorical(
+            Categorical::new(
+                vec!["A".into(), "B".into(), "C".into()],
+                vec![0, 0, 1, 1, 2, -1],
+                false,
+            )
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    let groups = meta.group_by(&["cluster"], 1).unwrap();
+    (dataset, groups)
+}
+
+#[test]
+fn effect_conventions_use_distinct_back_transforms_and_ignore_excluded_cells() {
+    let (dataset, groups) = fixture(ExpressionScale::Log1pNormalized {
+        scale_factor: None,
+        log_base: 2.0,
+    });
+    let analysis = DifferentialExpression::new(&dataset, &groups).unwrap();
+    for (convention, expected) in [
+        (FoldChange::Scanpy, (2.0 / 2f64.sqrt()).log2()),
+        (FoldChange::Seurat, 1.0),
+    ] {
+        analysis
+            .for_each_gene(
+                Contrasts::Pairwise {
+                    group: 0,
+                    reference: 1,
+                },
+                Some(EffectConfig {
+                    convention,
+                    pseudocount: 1.0,
+                }),
+                |gene, effects| {
+                    let effect = effects[0];
+                    if gene == 0 {
+                        assert_eq!(effect.group.size, 2);
+                        assert_eq!(effect.group.expressing, 1);
+                        assert_eq!(effect.group.detected_fraction, 0.5);
+                        assert_eq!(effect.group.mean, 1.0);
+                        assert_eq!(effect.group.sample_variance, Some(2.0));
+                        assert!((effect.log2_fold_change.unwrap() - expected).abs() < 1e-12);
+                    } else {
+                        assert_eq!(effect.log2_fold_change, Some(0.0));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    analysis
+        .for_each_gene(Contrasts::AllVsRest, None, |gene, effects| {
+            assert_eq!(effects.len(), 3);
+            if gene == 0 {
+                assert_eq!(effects[0].reference.size, 3);
+                assert_eq!(effects[0].reference.expressing, 2);
+                assert!((effects[0].reference.mean - 4.0 / 3.0).abs() < 1e-12);
+                assert!((effects[0].reference.sample_variance.unwrap() - 7.0 / 3.0).abs() < 1e-12);
+                assert_eq!(effects[2].group.sample_variance, None);
+                assert_eq!(effects[2].reference.mean, 0.75);
+            }
+            assert!(effects.iter().all(|row| row.log2_fold_change.is_none()));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn fold_change_requires_a_valid_scale_and_pseudocount() {
+    let (dataset, groups) = fixture(ExpressionScale::Unknown);
+    let analysis = DifferentialExpression::new(&dataset, &groups).unwrap();
+    assert!(
+        analysis
+            .for_each_gene(
+                Contrasts::AllVsRest,
+                Some(EffectConfig {
+                    convention: FoldChange::Scanpy,
+                    pseudocount: 1.0
+                }),
+                |_, _| unreachable!(),
+            )
+            .is_err()
+    );
+    let (dataset, groups) = fixture(ExpressionScale::RawRealCounts);
+    let analysis = DifferentialExpression::new(&dataset, &groups).unwrap();
+    assert!(
+        analysis
+            .for_each_gene(
+                Contrasts::AllVsRest,
+                Some(EffectConfig {
+                    convention: FoldChange::Scanpy,
+                    pseudocount: 0.0
+                }),
+                |_, _| unreachable!(),
+            )
+            .is_err()
+    );
+}

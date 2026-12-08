@@ -149,11 +149,14 @@ impl<'a> GeneIndex<'a> {
     /// Stored (cell index, expression) pairs for a gene.
     pub fn values(&self, gene: usize) -> Option<impl Iterator<Item = (usize, f64)> + '_> {
         let values = &self.dataset.matrix().values;
-        Some(
-            self.positions(gene)?
-                .iter()
-                .map(|&(cell, position)| (cell, f64::from(values[position]))),
-        )
+        let exact = self.dataset.integer_expression();
+        Some(self.positions(gene)?.iter().map(move |&(cell, position)| {
+            let value = match exact {
+                Some(exact) => exact[position] as f64,
+                None => f64::from(values[position]),
+            };
+            (cell, value)
+        }))
     }
 }
 
