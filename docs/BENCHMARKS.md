@@ -138,6 +138,25 @@ runs were 55 and 62 ms faster than the initial 0.3.0 build. Wilcoxon testing
 took 63-70 ms with the buffer change. All six marker tables matched byte for
 byte across the release runs.
 
+### Native CSC indices for Matrix Market
+
+The loader now assembles columns with `u32` row indices and `u64` offsets.
+It sums duplicate counts and drops zeros while assembling each column, then
+hands the buffers to the validating kira-scio constructor. The Matrix Market
+path skips the prior full-matrix canonicalization scan and index conversion.
+
+Two additional paired runs used the same synthetic input, core affinity,
+thread count, and reverse run order as above.
+
+| Build | Wall time (s) | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| Line-buffer reuse, `e957607` | 1.518-1.606 | 366,284 |
+| Line-buffer reuse and native CSC indices | 1.471-1.494 | 366,248 |
+
+All four marker tables matched byte for byte. The native-index build was
+faster in both pairs. The baseline varied by 89 ms between runs, so the
+measured differences are specific to these runs.
+
 ## Scientific reference checks
 
 The CI reference job pins AnnData 0.12.10 and Scanpy 1.11.5 to the project's

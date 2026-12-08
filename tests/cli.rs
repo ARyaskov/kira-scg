@@ -107,6 +107,59 @@ fn matrix_market_checks_record_count_before_canonicalization() {
     }
 }
 
+#[test]
+fn matrix_market_canonicalizes_native_indices_and_preserves_exact_counts() {
+    use kira_scg::input::load_10x_dir;
+
+    let input = scratch();
+    fs::write(input.join("genes.tsv"), "g1\tG1\ng2\tG2\n").unwrap();
+    fs::write(input.join("barcodes.tsv"), "c1\nc2\nc3\n").unwrap();
+    let matrix = input.join("matrix.mtx");
+    let write = |field, records, coordinates| {
+        fs::write(
+            &matrix,
+            format!(
+                "%%MatrixMarket matrix coordinate {field} general\n2 3 {records}\n{coordinates}"
+            ),
+        )
+        .unwrap();
+    };
+
+    write(
+        "integer",
+        6,
+        "2 3 7\n2 1 9007199254740992\n1 3 1\n1 1 0\n2 1 1\n2 2 0\n",
+    );
+    let dataset = load_10x_dir(&input).unwrap().dataset;
+    assert_eq!(dataset.matrix().col_ptr(), [0, 1, 1, 3]);
+    assert_eq!(dataset.matrix().row_idx(), [1, 0, 1]);
+    assert_eq!(dataset.integer_counts().unwrap(), [9007199254740993, 1, 7]);
+
+    write("real", 5, "2 3 0\n2 1 1.25\n1 1 0.5\n2 1 2.5\n2 2 -0.0\n");
+    let dataset = load_10x_dir(&input).unwrap().dataset;
+    assert_eq!(dataset.matrix().col_ptr(), [0, 2, 2, 2]);
+    assert_eq!(dataset.matrix().row_idx(), [0, 1]);
+    assert_eq!(dataset.matrix().values(), [0.5, 3.75]);
+    assert!(dataset.integer_counts().is_none());
+
+    for (field, coordinates, expected) in [
+        ("integer", "4294967297 1 1\n1 1 1\n", "invalid coordinate"),
+        ("integer", "1 4 1\n1 1 1\n", "invalid coordinate"),
+        (
+            "integer",
+            "1 1 18446744073709551615\n1 1 1\n",
+            "exceeds u64 range",
+        ),
+        ("real", "1 1 3e38\n1 1 3e38\n", "exceeds f32 range"),
+        ("real", "1 1 -1\n1 1 2\n", "finite and non-negative"),
+        ("real", "1 1 NaN\n1 1 2\n", "finite and non-negative"),
+    ] {
+        write(field, 2, coordinates);
+        let result = load_10x_dir(&input);
+        assert!(matches!(result, Err(error) if error.to_string().contains(expected)));
+    }
+}
+
 #[cfg(feature = "hdf5-io")]
 #[test]
 fn h5ad_api_rejects_unaligned_annotations_before_writing() {

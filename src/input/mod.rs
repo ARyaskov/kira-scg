@@ -4,12 +4,12 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use kira_scio::discover;
+use kira_scio::{SoaCscMatrix, discover};
 use serde::{Serialize, Serializer};
 
 use crate::types::{
-    Cell, CscInput, Dataset, ExpressionProvenance, ExpressionScale, Gene, RNA_FEATURE_TYPE,
-    is_mitochondrial,
+    CanonicalCsc, Cell, Dataset, ExpressionProvenance, ExpressionScale, Gene, RNA_FEATURE_TYPE,
+    canonical_column, is_mitochondrial, sum_integer_counts, sum_real_counts,
 };
 use crate::{Error, Result};
 
@@ -19,11 +19,6 @@ mod anndata;
 mod cell_ranger;
 #[cfg(feature = "hdf5-io")]
 mod hdf5_strings;
-
-enum InputMatrix {
-    Integer(CscInput<u64>),
-    Real(CscInput<f32>),
-}
 
 pub struct DatasetAndSummary {
     pub dataset: Dataset,
@@ -221,33 +216,33 @@ pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
             "matrix dimensions and metadata lengths differ",
         ));
     }
-    let matrix = if integer {
-        InputMatrix::Integer(read_matrix_market_entries(
+    validate_axes(&genes, &cells)?;
+    let dataset = if integer {
+        let counts = read_matrix_market_entries(
             &paths.matrix,
             &mut reader,
             &matrix_market,
-        )?)
+            |_: u64| true,
+            |entries| sum_integer_counts(entries.iter().map(|&(_, count)| count)),
+        )?;
+        Dataset::from_integer_csc(counts, genes, cells, ExpressionScale::RawIntegerCounts)?
     } else {
-        InputMatrix::Real(read_matrix_market_entries(
+        let counts = read_matrix_market_entries(
             &paths.matrix,
             &mut reader,
             &matrix_market,
-        )?)
+            |count: f32| count.is_finite() && count >= 0.0,
+            |entries| sum_real_counts(entries.iter().map(|&(_, count)| count)),
+        )?;
+        let matrix = counts.into_matrix(cells.len(), genes.len())?;
+        Dataset::new(matrix, genes, cells)?
     };
     let files = SummaryFiles {
         matrix: paths.matrix,
         features: Some(features),
         barcodes: Some(barcodes),
     };
-    finish(
-        path,
-        "10x-mex",
-        files,
-        Some(matrix_market),
-        matrix,
-        genes,
-        cells,
-    )
+    Ok(finish(path, "10x-mex", files, Some(matrix_market), dataset))
 }
 
 fn read_matrix_market_header(
@@ -284,6 +279,8 @@ fn read_matrix_market_header(
             .collect::<std::result::Result<_, _>>()
             .map_err(|_| Error::mtx(path, "invalid matrix dimensions"))?;
         if let [reported_rows, reported_cols, reported_nnz] = dims.as_slice() {
+            SoaCscMatrix::check_dims(*reported_cols, *reported_rows)
+                .map_err(|error| Error::mtx(path, error.to_string()))?;
             reported_rows
                 .checked_mul(*reported_cols)
                 .ok_or_else(|| Error::mtx(path, "matrix dimensions overflow usize"))?;
@@ -301,11 +298,13 @@ fn read_matrix_market_header(
     Err(Error::mtx(path, "missing matrix dimensions"))
 }
 
-fn read_matrix_market_entries<T: std::str::FromStr>(
+fn read_matrix_market_entries<T: std::str::FromStr + Copy + Default + PartialEq>(
     path: &Path,
     reader: &mut impl BufRead,
     header: &MatrixMarketSummary,
-) -> Result<CscInput<T>> {
+    valid_value: impl Fn(T) -> bool,
+    combine: impl Fn(&[(u32, T)]) -> Result<T>,
+) -> Result<CanonicalCsc<T>> {
     let mut columns: Vec<Vec<_>> = (0..header.reported_cols).map(|_| Vec::new()).collect();
     let mut records = 0;
     let mut buffer = String::new();
@@ -330,9 +329,9 @@ fn read_matrix_market_entries<T: std::str::FromStr>(
         let mut fields = line.split_whitespace();
         let row = fields
             .next()
-            .and_then(|text| text.parse::<usize>().ok())
+            .and_then(|text| text.parse::<u32>().ok())
             .and_then(|row| row.checked_sub(1))
-            .filter(|&row| row < header.reported_rows)
+            .filter(|&row| (row as usize) < header.reported_rows)
             .ok_or_else(invalid)?;
         let col = fields
             .next()
@@ -362,16 +361,18 @@ fn read_matrix_market_entries<T: std::str::FromStr>(
     let mut values = Vec::with_capacity(records);
     col_ptr.push(0);
     for mut column in columns {
-        column.sort_by_key(|entry| entry.0);
-        for (row, value) in column {
+        if column.iter().any(|&(_, value)| !valid_value(value)) {
+            return Err(Error::invalid(
+                "CSC expression must be finite and non-negative",
+            ));
+        }
+        canonical_column(&mut column, &combine, |row, value| {
             row_idx.push(row);
             values.push(value);
-        }
-        col_ptr.push(values.len());
+        })?;
+        col_ptr.push(values.len() as u64);
     }
-    Ok(CscInput {
-        n_genes: header.reported_rows,
-        n_cells: header.reported_cols,
+    Ok(CanonicalCsc {
         col_ptr,
         row_idx,
         values,
@@ -392,21 +393,14 @@ fn finish(
     input_format: &'static str,
     files: SummaryFiles,
     matrix_market: Option<MatrixMarketSummary>,
-    matrix: InputMatrix,
-    genes: Vec<Gene>,
-    cells: Vec<Cell>,
-) -> Result<DatasetAndSummary> {
-    validate_axes(&genes, &cells)?;
-    let mut dataset = match matrix {
-        InputMatrix::Integer(matrix) => Dataset::new_integer(matrix, genes, cells)?,
-        InputMatrix::Real(matrix) => Dataset::new(matrix.try_into()?, genes, cells)?,
-    };
+    mut dataset: Dataset,
+) -> DatasetAndSummary {
     dataset.set_source_matrix(if matrix_market.is_some() {
         "matrix.mtx"
     } else {
         "/matrix"
     });
-    Ok(summarize(path, input_format, files, matrix_market, dataset))
+    summarize(path, input_format, files, matrix_market, dataset)
 }
 
 fn validate_axes(genes: &[Gene], cells: &[Cell]) -> Result<()> {

@@ -3,10 +3,15 @@ use std::path::Path;
 use hdf5::types::TypeDescriptor;
 use hdf5::{Dataset, Group, H5Type};
 
-use crate::types::{Cell, CscInput};
+use crate::types::{Cell, CscInput, Dataset as ExpressionDataset};
 use crate::{Error, Result};
 
-use super::{DatasetAndSummary, InputMatrix, SummaryFiles, finish, make_gene};
+use super::{DatasetAndSummary, SummaryFiles, finish, make_gene, validate_axes};
+
+enum InputMatrix {
+    Integer(CscInput<u64>),
+    Real(CscInput<f32>),
+}
 
 pub(super) fn load(path: &Path) -> Result<DatasetAndSummary> {
     let file = hdf5::File::open(path).map_err(|error| Error::hdf5("10x/open", error))?;
@@ -76,23 +81,28 @@ pub(super) fn load(path: &Path) -> Result<DatasetAndSummary> {
             "10x HDF5 feature annotations do not match the matrix",
         ));
     }
-    let genes = ids
+    let genes: Vec<_> = ids
         .iter()
         .zip(&names)
         .zip(&kinds)
         .map(|((id, name), kind)| make_gene(id, name, kind))
         .collect();
-    let cells = read_strings(&group, "barcodes")?
+    let cells: Vec<_> = read_strings(&group, "barcodes")?
         .into_iter()
         .map(|id| Cell { id: id.into() })
         .collect();
 
+    validate_axes(&genes, &cells)?;
+    let dataset = match matrix {
+        InputMatrix::Integer(matrix) => ExpressionDataset::new_integer(matrix, genes, cells)?,
+        InputMatrix::Real(matrix) => ExpressionDataset::new(matrix.try_into()?, genes, cells)?,
+    };
     let files = SummaryFiles {
         matrix: path.to_path_buf(),
         features: None,
         barcodes: None,
     };
-    finish(path, "10x-hdf5", files, None, matrix, genes, cells)
+    Ok(finish(path, "10x-hdf5", files, None, dataset))
 }
 
 fn to_usize(value: i64) -> Result<usize> {

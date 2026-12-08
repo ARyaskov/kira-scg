@@ -175,12 +175,6 @@ impl Dataset {
         cells: Vec<Cell>,
         scale: ExpressionScale,
     ) -> Result<Self> {
-        scale.validate()?;
-        if scale == ExpressionScale::RawRealCounts {
-            return Err(Error::invalid(
-                "integer expression requires an integer count declaration or a non-count scale",
-            ));
-        }
         if genes.len() != input.n_genes || cells.len() != input.n_cells {
             return Err(Error::invalid("CSC dimensions and metadata lengths differ"));
         }
@@ -190,17 +184,27 @@ impl Dataset {
             &mut input.col_ptr,
             &mut input.row_idx,
             &mut input.values,
-            |entries| {
-                entries.iter().try_fold(0u64, |sum, &(_, value)| {
-                    sum.checked_add(value)
-                        .ok_or_else(|| Error::invalid("combined CSC count exceeds u64 range"))
-                })
-            },
+            |entries| sum_integer_counts(entries.iter().map(|&(_, value)| value)),
         )?;
+        Self::from_integer_csc(input.into_canonical_buffers(), genes, cells, scale)
+    }
+
+    pub(crate) fn from_integer_csc(
+        input: CanonicalCsc<u64>,
+        genes: Vec<Gene>,
+        cells: Vec<Cell>,
+        scale: ExpressionScale,
+    ) -> Result<Self> {
+        scale.validate()?;
+        if scale == ExpressionScale::RawRealCounts {
+            return Err(Error::invalid(
+                "integer expression requires an integer count declaration or a non-count scale",
+            ));
+        }
         let values = input.values.iter().map(|&value| value as f32).collect();
-        let matrix = canonical_matrix(
-            input.n_cells,
-            input.n_genes,
+        let matrix = validated_csc(
+            cells.len(),
+            genes.len(),
             input.col_ptr,
             input.row_idx,
             values,
@@ -383,6 +387,33 @@ pub struct CscInput<T> {
     pub values: Vec<T>,
 }
 
+pub(crate) struct CanonicalCsc<T> {
+    pub col_ptr: Vec<u64>,
+    pub row_idx: Vec<u32>,
+    pub values: Vec<T>,
+}
+
+impl<T> CscInput<T> {
+    fn into_canonical_buffers(self) -> CanonicalCsc<T> {
+        // Local canonicalization checked the shape and row bounds before narrowing.
+        CanonicalCsc {
+            col_ptr: self
+                .col_ptr
+                .into_iter()
+                .map(|offset| offset as u64)
+                .collect(),
+            row_idx: self.row_idx.into_iter().map(|gene| gene as u32).collect(),
+            values: self.values,
+        }
+    }
+}
+
+impl CanonicalCsc<f32> {
+    pub(crate) fn into_matrix(self, n_cells: usize, n_genes: usize) -> Result<SoaCscMatrix> {
+        validated_csc(n_cells, n_genes, self.col_ptr, self.row_idx, self.values)
+    }
+}
+
 impl TryFrom<CscInput<f32>> for SoaCscMatrix {
     type Error = Error;
 
@@ -402,35 +433,20 @@ impl TryFrom<CscInput<f32>> for SoaCscMatrix {
             &mut input.col_ptr,
             &mut input.row_idx,
             &mut input.values,
-            |entries| {
-                let sum: f64 = entries.iter().map(|&(_, value)| f64::from(value)).sum();
-                let value = sum as f32;
-                if !value.is_finite() {
-                    return Err(Error::invalid("combined CSC count exceeds f32 range"));
-                }
-                Ok(value)
-            },
+            |entries| sum_real_counts(entries.iter().map(|&(_, value)| value)),
         )?;
-        canonical_matrix(
-            input.n_cells,
-            input.n_genes,
-            input.col_ptr,
-            input.row_idx,
-            input.values,
-        )
+        let (n_cells, n_genes) = (input.n_cells, input.n_genes);
+        input.into_canonical_buffers().into_matrix(n_cells, n_genes)
     }
 }
 
-fn canonical_matrix(
+fn validated_csc(
     n_cells: usize,
     n_genes: usize,
-    col_ptr: Vec<usize>,
-    row_idx: Vec<usize>,
+    col_ptr: Vec<u64>,
+    row_idx: Vec<u32>,
     values: Vec<f32>,
 ) -> Result<SoaCscMatrix> {
-    // The shape check and local canonicalization bound all row indices.
-    let col_ptr = col_ptr.into_iter().map(|offset| offset as u64).collect();
-    let row_idx = row_idx.into_iter().map(|gene| gene as u32).collect();
     SoaCscMatrix::try_from_csc(n_cells, n_genes, col_ptr, row_idx, values)
         .map_err(|error| Error::invalid(error.to_string()))
 }
@@ -478,24 +494,53 @@ fn canonicalize_counts<T: Copy + Default + PartialEq>(
             row_idx[start..end]
                 .iter()
                 .copied()
-                .zip(values[start..end].iter().copied())
-                .filter(|(_, value)| *value != zero),
+                .zip(values[start..end].iter().copied()),
         );
-        entries.sort_by_key(|&(row, _)| row);
-        for same_gene in entries.chunk_by(|a, b| a.0 == b.0) {
-            row_idx[write_at] = same_gene[0].0;
-            values[write_at] = if same_gene.len() == 1 {
-                same_gene[0].1
-            } else {
-                combine(same_gene)?
-            };
+        canonical_column(&mut entries, &combine, |row, value| {
+            row_idx[write_at] = row;
+            values[write_at] = value;
             write_at += 1;
-        }
+        })?;
     }
     col_ptr[n_cells] = write_at;
     row_idx.truncate(write_at);
     values.truncate(write_at);
     Ok(())
+}
+
+pub(crate) fn canonical_column<I: Copy + Ord, T: Copy + Default + PartialEq>(
+    entries: &mut [(I, T)],
+    combine: impl Fn(&[(I, T)]) -> Result<T>,
+    mut append: impl FnMut(I, T),
+) -> Result<()> {
+    entries.sort_by_key(|&(row, _)| row);
+    for same_gene in entries.chunk_by(|a, b| a.0 == b.0) {
+        let (row, first) = same_gene[0];
+        let value = if same_gene.len() == 1 {
+            first
+        } else {
+            combine(same_gene)?
+        };
+        if value != T::default() {
+            append(row, value);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn sum_integer_counts(mut values: impl Iterator<Item = u64>) -> Result<u64> {
+    values.try_fold(0u64, |sum, value| {
+        sum.checked_add(value)
+            .ok_or_else(|| Error::invalid("combined CSC count exceeds u64 range"))
+    })
+}
+
+pub(crate) fn sum_real_counts(values: impl Iterator<Item = f32>) -> Result<f32> {
+    let value = values.map(f64::from).sum::<f64>() as f32;
+    if !value.is_finite() {
+        return Err(Error::invalid("combined CSC count exceeds f32 range"));
+    }
+    Ok(value)
 }
 
 /// Case-insensitive prefixes flagged as mitochondrial.
