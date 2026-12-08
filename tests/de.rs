@@ -309,3 +309,25 @@ fn wilcoxon_preserves_rank_for_u64_neighbors_and_handles_huge_zero_blocks() {
     assert_eq!(rare.auroc, Some(1.0));
     assert!((rare.z_score.unwrap() - 1_000f64).abs() < 1e-10);
 }
+
+#[test]
+fn p_value_adjustment_uses_defined_tests_and_restores_gene_order() {
+    use kira_scg::markers::{Adjustment, adjust_p_values};
+
+    let p = [Some(0.04), None, Some(0.01), Some(0.04), Some(0.50)];
+    let corrected = adjust_p_values(&p, Adjustment::Bh).unwrap();
+    let expected = [
+        Some(0.04 * 4.0 / 3.0),
+        None,
+        Some(0.04),
+        Some(0.04 * 4.0 / 3.0),
+        Some(0.50),
+    ];
+    assert_eq!(corrected, expected);
+    assert_eq!(
+        adjust_p_values(&p, Adjustment::Bonferroni).unwrap(),
+        [Some(0.16), None, Some(0.04), Some(0.16), Some(1.0)]
+    );
+    assert_eq!(adjust_p_values(&p, Adjustment::None).unwrap(), p);
+    assert!(adjust_p_values(&[Some(f64::NAN)], Adjustment::Bh).is_err());
+}

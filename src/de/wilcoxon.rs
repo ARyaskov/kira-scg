@@ -1,4 +1,4 @@
-use statrs::function::erf::erfc;
+use libm::erfc;
 
 use crate::{Error, Result};
 

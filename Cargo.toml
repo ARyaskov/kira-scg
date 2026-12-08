@@ -41,6 +41,7 @@ ndarray = { version = "0.15", optional = true }
 faer = { version = "0.22", default-features = false, features = ["std", "linalg"] }
 csv = "1.4.0"
 statrs = { version = "0.19.1", default-features = false }
+libm = "0.2.16"
 
 [profile.release]
 opt-level = 3

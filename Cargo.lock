@@ -733,6 +733,7 @@ dependencies = [
  "hdf5",
  "hdf5-sys",
  "kira-scio",
+ "libm",
  "ndarray",
  "rand",
  "rand_distr",

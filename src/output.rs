@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,4 +72,44 @@ pub fn write_atomic(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Res
     let temporary = scratch.join("output");
     write(&temporary)?;
     fs::rename(&temporary, path).map_err(|error| Error::io(path, error))
+}
+
+/// Validate the destinations of a multi-file CLI command before writing artifacts.
+pub fn prepare_output_files<const N: usize>(
+    directory: &Path,
+    names: [&str; N],
+    inputs: &[&Path],
+) -> Result<[PathBuf; N]> {
+    fs::create_dir_all(directory).map_err(|error| Error::io(directory, error))?;
+    let outputs = names.map(|name| directory.join(name));
+    for (index, path) in outputs.iter().enumerate() {
+        for input in inputs {
+            check_input_output(input, path)?;
+        }
+        for previous in &outputs[..index] {
+            check_distinct_outputs(previous, path)?;
+        }
+        match fs::metadata(path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(Error::invalid(format!(
+                    "output {} must be a regular file",
+                    path.display()
+                )));
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(Error::io(path, error)),
+        }
+    }
+    Ok(outputs)
+}
+
+pub fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    write_atomic(path, |temporary| {
+        let mut file = fs::File::create(temporary).map_err(|error| Error::io(path, error))?;
+        serde_json::to_writer_pretty(&file, value)
+            .map_err(|error| Error::invalid(format!("JSON write error: {error}")))?;
+        file.flush().map_err(|error| Error::io(path, error))?;
+        file.sync_all().map_err(|error| Error::io(path, error))
+    })
 }

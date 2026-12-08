@@ -435,3 +435,63 @@ fn qc_exports_categorical_metadata_and_rejects_reserved_columns() {
     assert!(String::from_utf8_lossy(&process.stderr).contains("conflicts with H5AD export"));
     assert_eq!(fs::read(&output).unwrap(), original);
 }
+
+#[test]
+fn markers_adjust_before_selection_and_validate_all_output_paths() {
+    let scratch = scratch();
+    let metadata = scratch.join("cells.tsv");
+    fs::write(
+        &metadata,
+        "barcode\tcluster\ndirty-4\tB\ndirty-1\tA\ndirty-2\tA\ndirty-3\tB\n",
+    )
+    .unwrap();
+    let run_markers = |directory: &Path, top: Option<&str>| {
+        let mut command = cli();
+        command
+            .args([
+                "markers",
+                "--group-by",
+                "cluster",
+                "--group",
+                "A",
+                "--reference",
+                "B",
+            ])
+            .arg("--input")
+            .arg(fixture())
+            .arg("--metadata")
+            .arg(&metadata)
+            .arg("--out")
+            .arg(directory);
+        if let Some(top) = top {
+            command.args(["--top", top]);
+        }
+        command.output().unwrap()
+    };
+    let full = scratch.join("full");
+    let selected = scratch.join("selected");
+    let first = run_markers(&full, None);
+    let second = run_markers(&selected, Some("1"));
+    assert!(first.status.success(), "{first:?}");
+    assert!(second.status.success(), "{second:?}");
+    let full_table = fs::read_to_string(full.join("markers.tsv")).unwrap();
+    let selected_table = fs::read_to_string(selected.join("markers.tsv")).unwrap();
+    assert_eq!(full_table.lines().count(), 4);
+    assert_eq!(
+        selected_table.lines().collect::<Vec<_>>(),
+        full_table.lines().take(2).collect::<Vec<_>>()
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(selected.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["contrasts"][0]["selected_markers"], 1);
+    assert_eq!(summary["contrasts"][0]["tested_genes"], 3);
+    let provenance: serde_json::Value =
+        serde_json::from_slice(&fs::read(selected.join("pipeline_step.json")).unwrap()).unwrap();
+    assert_eq!(provenance["stage"], "markers");
+
+    let blocked = scratch.join("blocked");
+    fs::create_dir_all(blocked.join("pipeline_step.json")).unwrap();
+    assert!(!run_markers(&blocked, None).status.success());
+    assert!(!blocked.join("markers.tsv").exists());
+    assert!(!blocked.join("summary.json").exists());
+}

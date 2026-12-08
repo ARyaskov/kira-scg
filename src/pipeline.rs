@@ -237,17 +237,25 @@ pub fn run(dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
             "count-based QC requires raw count expression",
         ));
     }
+    with_threads(plan.threads, || run_stages(dataset, plan))
+}
+
+pub fn with_threads<T: Send>(
+    threads: Option<usize>,
+    operation: impl FnOnce() -> Result<T> + Send,
+) -> Result<T> {
+    validate_threads(threads)?;
     #[cfg(feature = "threads")]
-    if let Some(threads) = plan.threads {
+    if let Some(threads) = threads {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .map_err(|error| Error::ThreadPool {
                 message: error.to_string(),
             })?;
-        return pool.install(|| run_stages(dataset, plan));
+        return pool.install(operation);
     }
-    run_stages(dataset, plan)
+    operation()
 }
 
 fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {

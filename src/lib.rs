@@ -5,6 +5,7 @@ pub mod export;
 pub mod filter;
 pub mod hvg;
 pub mod input;
+pub mod markers;
 pub mod metadata;
 pub mod normalize;
 pub mod output;

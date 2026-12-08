@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::de::Alternative;
 use crate::filter::FilterOrder;
+use crate::markers::{Adjustment, Direction, Method, RankBy};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -27,6 +29,8 @@ pub enum Command {
         #[arg(long)]
         threads: Option<usize>,
     },
+    /// Discover exploratory cell-level markers.
+    Markers(MarkersArgs),
     Qc {
         #[arg(long)]
         input: PathBuf,
@@ -78,6 +82,78 @@ pub enum Command {
         #[arg(long)]
         threads: Option<usize>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct MarkersArgs {
+    #[arg(long)]
+    pub input: PathBuf,
+    #[command(flatten)]
+    pub expression: ExpressionArgs,
+    #[command(flatten)]
+    pub grouping: GroupingArgs,
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long)]
+    pub threads: Option<usize>,
+    #[arg(long, value_enum, default_value = "wilcoxon")]
+    pub method: Method,
+    #[arg(long, value_enum)]
+    pub contrast: Option<ContrastMode>,
+    #[arg(long)]
+    pub group: Option<String>,
+    #[arg(long, requires = "group")]
+    pub reference: Option<String>,
+    #[arg(long, value_enum, default_value = "two-sided")]
+    pub alternative: Alternative,
+    #[arg(long)]
+    pub continuity_correction: bool,
+    #[arg(long)]
+    pub no_tie_correction: bool,
+    #[arg(long, value_enum, default_value = "scanpy")]
+    pub fold_change: FoldChangeMode,
+    #[arg(long)]
+    pub pseudocount: Option<f64>,
+    #[arg(long, value_enum, default_value = "bh")]
+    pub adjust_method: Adjustment,
+    #[arg(long, value_enum, default_value = "both")]
+    pub direction: Direction,
+    #[arg(long, value_enum, default_value = "adjusted-p")]
+    pub rank_by: RankBy,
+    #[arg(long, default_value_t = 0.0)]
+    pub min_pct: f64,
+    #[arg(long, default_value_t = 0.0)]
+    pub min_log2fc: f64,
+    #[arg(long)]
+    pub min_group_size: Option<usize>,
+    #[arg(long)]
+    pub top: Option<usize>,
+    #[arg(long)]
+    pub normalize: bool,
+    #[arg(long, requires = "normalize")]
+    pub scale_factor: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ContrastMode {
+    OneVsRest,
+    Pairwise,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FoldChangeMode {
+    Scanpy,
+    Seurat,
+    None,
+}
+
+#[derive(Debug, Args)]
+pub struct GroupingArgs {
+    #[command(flatten)]
+    pub metadata_args: MetadataArgs,
+    /// Comma-separated categorical metadata columns.
+    #[arg(long, required = true, value_delimiter = ',')]
+    pub group_by: Vec<String>,
 }
 
 #[derive(Debug, Args)]

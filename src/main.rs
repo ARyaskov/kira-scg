@@ -11,16 +11,20 @@ use kira_scg::filter::FilterConfig;
 use kira_scg::hvg::HVGMode;
 use kira_scg::input::{SummaryFiles, load_with_options};
 use kira_scg::normalize::NormalizeConfig;
-use kira_scg::output::{check_distinct_outputs, check_input_output, write_atomic};
+use kira_scg::output::{check_distinct_outputs, check_input_output, write_atomic, write_json};
 use kira_scg::pca::PCAConfig;
 use kira_scg::pipeline::{
     ExportSummary, HvgConfig, MitoAnnotation, PipelinePlan, log_step, run, validate_threads,
 };
 
+#[path = "commands/markers.rs"]
+mod markers_command;
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Markers(args) => markers_command::run(args)?,
         Command::Load {
             input,
             expression,
@@ -30,7 +34,7 @@ fn main() -> Result<()> {
             validate_threads(threads)?;
             let result = load_with_options(&input, expression.options()?)?;
             validate_outputs(&result.summary.files, &out)?;
-            write_summary(&out, &result.summary)?;
+            write_json(&out, &result.summary)?;
         }
         Command::Qc {
             input,
@@ -163,7 +167,7 @@ fn main() -> Result<()> {
                 })?;
                 result.summary.cell_qc_tsv = Some(path.to_string_lossy().into_owned());
             }
-            write_summary(&out, &result.summary)?;
+            write_json(&out, &result.summary)?;
         }
     }
 
@@ -175,13 +179,4 @@ fn validate_outputs(files: &SummaryFiles, output: &std::path::Path) -> Result<()
         check_input_output(input, output)?;
     }
     Ok(())
-}
-
-fn write_summary<T: serde::Serialize>(out: &std::path::Path, value: &T) -> Result<()> {
-    write_atomic(out, |temporary| {
-        let file = File::create(temporary).map_err(|error| Error::io(out, error))?;
-        serde_json::to_writer_pretty(&file, value)
-            .map_err(|error| Error::invalid(format!("JSON write error: {error}")))?;
-        file.sync_all().map_err(|error| Error::io(out, error))
-    })
 }
