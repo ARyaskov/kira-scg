@@ -41,6 +41,9 @@ Otherwise, it uses a sparse count map per group. Sample, donor, and condition
 consistency checks compare dictionary codes, and library totals are checked
 over the aggregated counts. Group and gene order are deterministic.
 
+This historical kernel comparison used kira-scio 0.1.0. See
+[current benchmarks](BENCHMARKS.md) for measurements on kira-scio 0.3.0.
+
 On the synthetic million-cell fixture with 2,000 genes, 8 million input
 entries, and 128 cell-type/sample groups, sparse-only accumulation took 1.66 s
 end to end and adaptive accumulation took 1.35 s. Peak RSS was 397,020 and

@@ -245,8 +245,8 @@ fn normalization_retains_counts_only_when_requested() {
             matches!(retained.raw_counts(), Some(RawCounts::Real(_)))
         });
         assert_eq!(
-            summary_only.dataset.matrix().values,
-            retained.dataset.matrix().values
+            summary_only.dataset.matrix().values(),
+            retained.dataset.matrix().values()
         );
 
         #[cfg(feature = "hdf5-io")]
@@ -675,4 +675,44 @@ fn markers_parallel_batches_preserve_results_and_gene_order() {
         };
         assert_eq!(run("1"), run("4"));
     }
+}
+
+#[test]
+fn prefixed_mex_does_not_use_unprefixed_barcodes() {
+    let scratch = scratch();
+    let input = scratch.join("mex");
+    fs::create_dir(&input).unwrap();
+    fs::write(
+        input.join("sample_matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 7\n",
+    )
+    .unwrap();
+    fs::write(input.join("sample_genes.tsv"), "gene1\tGene 1\n").unwrap();
+    fs::write(input.join("barcodes.tsv"), "unrelated-cell\n").unwrap();
+    let report = scratch.join("report.json");
+    let run_load = || {
+        cli()
+            .args(["load", "--input"])
+            .arg(&input)
+            .arg("--out")
+            .arg(&report)
+            .output()
+            .unwrap()
+    };
+
+    let rejected = run_load();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("missing required file: barcodes"));
+    assert!(!report.exists());
+
+    fs::write(input.join("sample_barcodes.tsv"), "sample-cell\n").unwrap();
+    let accepted = run_load();
+    assert!(accepted.status.success(), "{accepted:?}");
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert!(
+        report["files"]["barcodes"]
+            .as_str()
+            .unwrap()
+            .ends_with("sample_barcodes.tsv")
+    );
 }

@@ -1,8 +1,10 @@
 use std::collections::HashSet;
-use std::io::BufRead;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use kira_scio::{discover, open_maybe_gz_existing};
+use flate2::read::GzDecoder;
+use kira_scio::discover;
 use serde::{Serialize, Serializer};
 
 use crate::types::{
@@ -140,24 +142,58 @@ pub fn load_with_options(path: &Path, options: InputOptions<'_>) -> Result<Datas
     load_10x_dir(path)
 }
 
+fn open_maybe_gz(path: &Path) -> Result<impl BufRead> {
+    let file = File::open(path).map_err(|error| Error::io(path, error))?;
+    let reader: Box<dyn Read> = if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"))
+    {
+        Box::new(GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    Ok(BufReader::new(reader))
+}
+
+fn matches_mex_prefix(path: &Path, prefix: Option<&str>, base: &str) -> bool {
+    // Discovery can fall back to an unprefixed file. Keep the matrix and
+    // annotations of a prefixed dataset together.
+    let Some(prefix) = prefix else { return true };
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(prefix))
+        .and_then(|rest| rest.strip_prefix(['_', '.']))
+        .is_some_and(|name| name.strip_suffix(".gz").unwrap_or(name) == base)
+}
+
 pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
     let paths = discover(path).map_err(|error| Error::scio(path, error))?;
-    let features = paths.features.or(paths.genes).ok_or_else(|| {
-        Error::invalid("missing required file: features.tsv(.gz) or genes.tsv(.gz)")
-    })?;
+    let prefix = paths.prefix.as_deref();
+    if !matches_mex_prefix(&paths.matrix, prefix, "matrix.mtx") {
+        return Err(Error::invalid(
+            "missing matrix.mtx(.gz) for the detected dataset prefix",
+        ));
+    }
+    let features = paths
+        .features
+        .filter(|path| matches_mex_prefix(path, prefix, "features.tsv"))
+        .or_else(|| {
+            paths
+                .genes
+                .filter(|path| matches_mex_prefix(path, prefix, "genes.tsv"))
+        })
+        .ok_or_else(|| {
+            Error::invalid("missing required file: features.tsv(.gz) or genes.tsv(.gz)")
+        })?;
     let barcodes = paths
         .barcodes
+        .filter(|path| matches_mex_prefix(path, prefix, "barcodes.tsv"))
         .ok_or_else(|| Error::invalid("missing required file: barcodes.tsv(.gz)"))?;
 
-    let mut lines = open_maybe_gz_existing(&paths.matrix)
-        .map_err(|error| Error::scio(&paths.matrix, error))?
-        .lines();
+    let mut lines = open_maybe_gz(&paths.matrix)?.lines();
     let (matrix_market, integer) = read_matrix_market_header(&paths.matrix, &mut lines)?;
     let mut genes = Vec::new();
-    for row in open_maybe_gz_existing(&features)
-        .map_err(|error| Error::scio(&features, error))?
-        .lines()
-    {
+    for row in open_maybe_gz(&features)?.lines() {
         let row = row.map_err(|error| Error::io(&features, error))?;
         let mut fields = row.split('\t').map(str::trim);
         let id = fields.next().unwrap_or_default();
@@ -168,8 +204,7 @@ pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
             .unwrap_or(RNA_FEATURE_TYPE);
         genes.push(make_gene(id, name, kind));
     }
-    let cells: Vec<_> = open_maybe_gz_existing(&barcodes)
-        .map_err(|error| Error::scio(&barcodes, error))?
+    let cells: Vec<_> = open_maybe_gz(&barcodes)?
         .lines()
         .map(|line| {
             let line = line.map_err(|error| Error::io(&barcodes, error))?;
@@ -355,7 +390,7 @@ fn finish(
     validate_axes(&genes, &cells)?;
     let mut dataset = match matrix {
         InputMatrix::Integer(matrix) => Dataset::new_integer(matrix, genes, cells)?,
-        InputMatrix::Real(matrix) => Dataset::new(matrix.into(), genes, cells)?,
+        InputMatrix::Real(matrix) => Dataset::new(matrix.try_into()?, genes, cells)?,
     };
     dataset.set_source_matrix(if matrix_market.is_some() {
         "matrix.mtx"

@@ -11,7 +11,7 @@ use rand_distr::{Distribution, StandardNormal};
 use crate::hvg::HVGResult;
 use crate::pca::{PCAConfig, PCAResult};
 use crate::pipeline::log_step;
-use crate::stats::Moments;
+use crate::stats::{Moments, cell_range};
 use crate::types::Dataset;
 use crate::{Error, Matrix, Result};
 
@@ -115,13 +115,13 @@ struct CenteredExpression<'a> {
 
 impl<'a> CenteredExpression<'a> {
     fn new(matrix: &'a Matrix, genes: &[usize]) -> Self {
-        let mut gene_map = vec![usize::MAX; matrix.n_genes];
+        let mut gene_map = vec![usize::MAX; matrix.n_genes()];
         for (selected, &gene) in genes.iter().enumerate() {
             gene_map[gene] = selected;
         }
         let mut moments = vec![Moments::default(); genes.len()];
-        for (&gene, &value) in matrix.row_idx.iter().zip(&matrix.values) {
-            let gene = gene_map[gene];
+        for (&gene, &value) in matrix.row_idx().iter().zip(matrix.values()) {
+            let gene = gene_map[gene as usize];
             if gene != usize::MAX {
                 moments[gene].push(f64::from(value));
             }
@@ -130,11 +130,11 @@ impl<'a> CenteredExpression<'a> {
         let mut sum_squares = 0.0;
         for moments in moments {
             let including_zeros = moments
-                .with_zeros(matrix.n_cells)
+                .with_zeros(matrix.n_cells())
                 .expect("canonical CSC contains at most one expression value per cell");
             means.push(including_zeros.mean().unwrap_or_default());
             sum_squares +=
-                including_zeros.population_variance().unwrap_or_default() * matrix.n_cells as f64;
+                including_zeros.population_variance().unwrap_or_default() * matrix.n_cells() as f64;
         }
         Self {
             matrix,
@@ -145,12 +145,12 @@ impl<'a> CenteredExpression<'a> {
     }
 
     fn cell_values(&self, cell: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
-        let range = self.matrix.col_ptr[cell]..self.matrix.col_ptr[cell + 1];
-        self.matrix.row_idx[range.clone()]
+        let range = cell_range(self.matrix, cell);
+        self.matrix.row_idx()[range.clone()]
             .iter()
-            .zip(&self.matrix.values[range])
+            .zip(&self.matrix.values()[range])
             .filter_map(|(&gene, &value)| {
-                let gene = self.gene_map[gene];
+                let gene = self.gene_map[gene as usize];
                 (gene != usize::MAX).then_some((gene, f64::from(value)))
             })
     }
@@ -167,7 +167,7 @@ impl<'a> CenteredExpression<'a> {
     }
 
     fn multiply_columns(&self, rhs: &Mat<f64>, par: Par) -> Mat<f64> {
-        project_columns(self.matrix.n_cells, rhs, par, |weights, out| {
+        project_columns(self.matrix.n_cells(), rhs, par, |weights, out| {
             let shift = self
                 .means
                 .iter()
@@ -208,7 +208,7 @@ impl<'a> CenteredExpression<'a> {
     }
 
     fn multiply_blocks(&self, rhs: &Mat<f64>, par: Par) -> Mat<f64> {
-        project_blocks(self.matrix.n_cells, rhs.ncols(), par, |start, output| {
+        project_blocks(self.matrix.n_cells(), rhs.ncols(), par, |start, output| {
             let source = block_columns(rhs, start, output.len());
             let weights: Vec<_> = (0..self.means.len())
                 .map(|gene| source.map(|column| column[gene]))
@@ -222,7 +222,7 @@ impl<'a> CenteredExpression<'a> {
             for shift in &mut shifts {
                 *shift = -*shift;
             }
-            for cell in 0..self.matrix.n_cells {
+            for cell in 0..self.matrix.n_cells() {
                 let mut scores = shifts;
                 for (gene, value) in self.cell_values(cell) {
                     for (score, &weight) in scores.iter_mut().zip(&weights[gene]) {
@@ -245,7 +245,7 @@ impl<'a> CenteredExpression<'a> {
                 .iter()
                 .map(|mean| sums.map(|sum| -mean * sum))
                 .collect();
-            for cell in 0..self.matrix.n_cells {
+            for cell in 0..self.matrix.n_cells() {
                 let w = weights.map(|column| column[cell]);
                 for (gene, value) in self.cell_values(cell) {
                     for (entry, weight) in projected[gene].iter_mut().zip(w) {
@@ -350,13 +350,14 @@ mod tests {
 
     #[test]
     fn sketch_blocks_match_scalar_columns_with_sparse_hvg_selection() {
-        let matrix = Matrix {
-            n_cells: 5,
-            n_genes: 4,
-            col_ptr: vec![0, 3, 4, 4, 5, 7],
-            row_idx: vec![0, 1, 3, 2, 0, 1, 3],
-            values: vec![0.1, 1000.0, 5.0, 40.0, 0.5, 2000.0, 9.0],
-        };
+        let matrix = Matrix::try_from_csc(
+            5,
+            4,
+            vec![0, 3, 4, 4, 5, 7],
+            vec![0, 1, 3, 2, 0, 1, 3],
+            vec![0.1, 1000.0, 5.0, 40.0, 0.5, 2000.0, 9.0],
+        )
+        .unwrap();
         let expression = CenteredExpression::new(&matrix, &[0, 2, 3]);
         let forward_weights =
             Mat::from_fn(3, 7, |row, col| (row as f64 + 0.37) * (col as f64 - 1.3));
@@ -383,14 +384,16 @@ mod tests {
     #[test]
     fn centered_norm_preserves_variation_near_a_large_offset() {
         let cells = 20_000usize;
-        let mut matrix = Matrix {
-            n_cells: cells,
-            n_genes: 1,
-            col_ptr: (0..=cells).collect(),
-            row_idx: vec![0; cells],
-            values: vec![100_000_000.0; cells],
-        };
-        matrix.values[0] += 8.0;
+        let mut values = vec![100_000_000.0; cells];
+        values[0] += 8.0;
+        let matrix = Matrix::try_from_csc(
+            cells,
+            1,
+            (0..=cells as u64).collect(),
+            vec![0; cells],
+            values,
+        )
+        .unwrap();
         let expression = CenteredExpression::new(&matrix, &[0]);
         let expected = 64.0 * (1.0 - 1.0 / cells as f64);
         assert!((expression.sum_squares - expected).abs() < 1e-4);

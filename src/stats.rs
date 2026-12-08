@@ -73,15 +73,21 @@ impl Moments {
     }
 }
 
+pub(crate) fn cell_range(matrix: &SoaCscMatrix, cell: usize) -> std::ops::Range<usize> {
+    let offsets = matrix.col_ptr();
+    // The validated CSC tail bounds every offset by values().len().
+    offsets[cell] as usize..offsets[cell + 1] as usize
+}
+
 /// Access one cell's stored entries as (gene index, CSC value position).
 pub(crate) fn cell_entries(
     matrix: &SoaCscMatrix,
     cell: usize,
 ) -> impl Iterator<Item = (usize, usize)> + '_ {
-    let positions = matrix.col_ptr[cell]..matrix.col_ptr[cell + 1];
-    matrix.row_idx[positions.clone()]
+    let positions = cell_range(matrix, cell);
+    matrix.row_idx()[positions.clone()]
         .iter()
-        .copied()
+        .map(|&gene| gene as usize)
         .zip(positions)
 }
 
@@ -93,9 +99,9 @@ pub(crate) fn nonzero_gene_moments(
     matrix: &SoaCscMatrix,
     transform: impl Fn(f32) -> f64,
 ) -> Vec<Moments> {
-    let mut genes = vec![Moments::default(); matrix.n_genes];
-    for (&gene, &value) in matrix.row_idx.iter().zip(&matrix.values) {
-        genes[gene].push(transform(value));
+    let mut genes = vec![Moments::default(); matrix.n_genes()];
+    for (&gene, &value) in matrix.row_idx().iter().zip(matrix.values()) {
+        genes[gene as usize].push(transform(value));
     }
     genes
 }
@@ -118,8 +124,8 @@ impl<'a> GeneIndex<'a> {
             .checked_add(1)
             .ok_or_else(|| Error::invalid("gene index dimension overflow"))?;
         let mut offsets = index_buffer(offset_count, 0usize)?;
-        for &gene in &matrix.row_idx {
-            offsets[gene + 1] += 1;
+        for &gene in matrix.row_idx() {
+            offsets[gene as usize + 1] += 1;
         }
         for gene in 1..offsets.len() {
             offsets[gene] += offsets[gene - 1];
@@ -148,7 +154,7 @@ impl<'a> GeneIndex<'a> {
 
     /// Stored (cell index, expression) pairs for a gene.
     pub fn values(&self, gene: usize) -> Option<impl Iterator<Item = (usize, f64)> + '_> {
-        let values = &self.dataset.matrix().values;
+        let values = self.dataset.matrix().values();
         let exact = self.dataset.integer_expression();
         Some(self.positions(gene)?.iter().map(move |&(cell, position)| {
             let value = match exact {

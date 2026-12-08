@@ -2,12 +2,15 @@
 
 ## Data and execution
 
-The internal matrix is gene-by-cell CSC with `usize` indices and `f32` values.
+The internal matrix is the validated gene-by-cell CSC type from kira-scio
+0.3.0, with `u64` column offsets, `u32` row indices, and `f32` values. Both
+axis lengths are limited to the `u32` range.
 A dataset owns the matrix, its expression provenance, and axis metadata.
 Construction checks CSC dimensions, pointer bounds, gene indices, and finite
 non-negative expression.
 Duplicate coordinates are summed, explicit zeros are removed, and gene indices
-are sorted within each cell.
+are sorted within each cell. Rust callers can pass raw real CSC buffers through
+`Matrix::try_from(CscInput<f32>)`, or use `Dataset::new_integer` for exact counts.
 
 The CLI loads input and builds a validated pipeline plan. The Rust
 `pipeline::run(dataset, &plan)` entry point works on an already loaded dataset.
@@ -26,7 +29,9 @@ With `KIRA_STATS=1`, stage timings go to stderr.
    CSV and TSV annotations are joined to cells by barcode. The `load` report
    includes all modalities and shows Matrix Market header dimensions for MEX input.
    The reader checks the advertised coordinate record count before removing
-   zeros or combining duplicates.
+   zeros or combining duplicates. MEX discovery and the CSC type come from
+   kira-scio. The format adapters preserve count precision and expression
+   provenance before constructing the matrix.
 2. **Select RNA and compute QC.** Count QC requires a raw count scale. `qc`
    selects `Gene Expression` features and reports the number of other feature
    rows excluded. Legacy two-column
@@ -45,7 +50,10 @@ With `KIRA_STATS=1`, stage timings go to stderr.
    apply natural-log `log1p`. An empty cell remains zero. The result retains the
    filtered counts when requested in the plan, aligned to the same CSC indices.
    The CLI requests retention for H5AD export. JSON-only normalization skips
-   the real-valued counts copy and releases integer counts after using them.
+   retaining a separate real-valued count buffer and releases integer counts
+   after using them. Normalization builds a replacement CSC matrix from the
+   same structure and commits it only after validation. A scale that causes
+   a stored value to underflow to zero produces an error.
    Integer inputs preserve exact values for H5AD independently of the
    floating-point expression matrix. Provenance records the original count
    encoding and the active expression scale. Normalization rejects an

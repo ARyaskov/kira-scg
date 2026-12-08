@@ -97,7 +97,7 @@ pub(super) fn load(path: &Path, options: InputOptions<'_>) -> Result<DatasetAndS
         }
         TypeDescriptor::Float(_) => {
             let input = map_values(matrix.read::<f64>()?, real_expression)?;
-            Dataset::new_expression(input.into(), genes, cells, scale)?
+            Dataset::new_expression(input.try_into()?, genes, cells, scale)?
         }
         _ => {
             return Err(Error::invalid(

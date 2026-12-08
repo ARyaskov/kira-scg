@@ -17,6 +17,10 @@ by the blocked kernel. The storage cost per active block is approximately
 
 ## Measured projection changes
 
+This comparison measures the original PCA optimization. Both binaries used
+kira-scio 0.1.0. See [current benchmarks](BENCHMARKS.md) for the migration
+comparison with kira-scio 0.3.0.
+
 Linux x86-64, Intel Core i7-12700, Rust 1.100.0 release, four threads, 30
 components, 10 oversampling columns, and one power iteration. The reference
 binary was built from `29f0dd5273afbe6d47a0c9573f298079da5e3c69`. Synthetic

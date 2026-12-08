@@ -3,6 +3,7 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::qc::{CellQC, GeneQC};
+use crate::stats::cell_range;
 use crate::types::{Dataset, DatasetParts};
 
 #[derive(Debug, Clone, Copy)]
@@ -83,9 +84,9 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
         .collect();
 
     let count = |&cell: &usize| {
-        matrix.row_idx[matrix.col_ptr[cell]..matrix.col_ptr[cell + 1]]
+        matrix.row_idx()[cell_range(&matrix, cell)]
             .iter()
-            .filter(|&&gene| gene_map[gene].is_some())
+            .filter(|&&gene| gene_map[gene as usize].is_some())
             .count()
     };
     #[cfg(feature = "threads")]
@@ -100,7 +101,7 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
     let mut nnz = 0;
     for &count in &counts {
         nnz += count;
-        col_ptr.push(nnz);
+        col_ptr.push(nnz as u64);
     }
     let mut row_idx = vec![0; nnz];
     let mut values = vec![0.0; nnz];
@@ -117,16 +118,17 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
             (cell, out_rows, out_values)
         })
         .collect();
-    let fill = |(cell, out_rows, out_values): (usize, &mut [usize], &mut [f32])| {
-        let range = matrix.col_ptr[cell]..matrix.col_ptr[cell + 1];
-        let source = matrix.row_idx[range.clone()]
+    let fill = |(cell, out_rows, out_values): (usize, &mut [u32], &mut [f32])| {
+        let range = cell_range(&matrix, cell);
+        let source = matrix.row_idx()[range.clone()]
             .iter()
-            .zip(&matrix.values[range]);
-        let selected = source.filter_map(|(&gene, &value)| gene_map[gene].map(|row| (row, value)));
+            .zip(&matrix.values()[range]);
+        let selected =
+            source.filter_map(|(&gene, &value)| gene_map[gene as usize].map(|row| (row, value)));
         for ((row, value), (out_row, out_value)) in
             selected.zip(out_rows.iter_mut().zip(out_values))
         {
-            *out_row = row;
+            *out_row = row as u32;
             *out_value = value;
         }
     };
@@ -139,8 +141,8 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
         let mut next = 0;
         // Selected positions retain their original order, so compaction can reuse the buffer.
         for &cell in &old_cells {
-            for pos in matrix.col_ptr[cell]..matrix.col_ptr[cell + 1] {
-                if gene_map[matrix.row_idx[pos]].is_some() {
+            for pos in cell_range(&matrix, cell) {
+                if gene_map[matrix.row_idx()[pos] as usize].is_some() {
                     counts[next] = counts[pos];
                     next += 1;
                 }
@@ -149,13 +151,8 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
         counts.truncate(next);
         counts
     });
-    let matrix = SoaCscMatrix {
-        n_cells: old_cells.len(),
-        n_genes: new_n_genes,
-        col_ptr,
-        row_idx,
-        values,
-    };
+    let matrix = SoaCscMatrix::try_from_csc(old_cells.len(), new_n_genes, col_ptr, row_idx, values)
+        .map_err(|error| Error::invalid(error.to_string()))?;
     let genes = genes
         .into_iter()
         .zip(keep_gene)

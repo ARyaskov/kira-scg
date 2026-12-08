@@ -17,7 +17,9 @@ floating-point, even when every value looks integral.
 
 Pipeline normalization divides by the cell library size, multiplies by the
 scale factor and applies natural log1p. It records that transformation only on
-success. A later normalization or count QC call rejects the transformed active
+success. If a stored value would underflow to zero, normalization rejects the
+result and the original matrix and counts stay available. A later normalization
+or count QC call rejects the transformed active
 matrix. External normalized data can declare an unknown scale factor when it
 is unavailable. Any declared factor must be finite and positive, and log1p bases
 must be finite and greater than one.

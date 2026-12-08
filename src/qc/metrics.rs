@@ -16,7 +16,7 @@ pub struct GeneQC {
 
 /// Per-cell `n_counts`, expressed-gene count, and mitochondrial fraction.
 pub fn compute_cell_qc(matrix: &SoaCscMatrix, genes: &[Gene]) -> Result<CellQC> {
-    compute_cell_qc_with(matrix, genes, |i| f64::from(matrix.values[i]))
+    compute_cell_qc_with(matrix, genes, |i| f64::from(matrix.values()[i]))
 }
 
 pub(crate) fn compute_dataset_cell_qc(dataset: &Dataset) -> Result<CellQC> {
@@ -33,22 +33,22 @@ fn compute_cell_qc_with(
     genes: &[Gene],
     value: impl Fn(usize) -> f64 + Sync,
 ) -> Result<CellQC> {
-    if matrix.n_genes != genes.len() {
+    if matrix.n_genes() != genes.len() {
         return Err(Error::invalid("gene metadata length mismatch"));
     }
-    let n_cells = matrix.n_cells;
+    let n_cells = matrix.n_cells();
     let mito_flags: Vec<bool> = genes.iter().map(|g| g.is_mito).collect();
 
     let mut n_counts = vec![0f64; n_cells];
     let mut n_genes = vec![0u32; n_cells];
     let mut pct_mt = vec![0f32; n_cells];
 
-    let col_ptr = &matrix.col_ptr;
+    let col_ptr = matrix.col_ptr();
     let mito_flags = mito_flags.as_slice();
 
     let work = |c: usize, out_counts: &mut f64, out_n_genes: &mut u32, out_pct: &mut f32| {
-        let start = col_ptr[c];
-        let end = col_ptr[c + 1];
+        let start = col_ptr[c] as usize;
+        let end = col_ptr[c + 1] as usize;
         let mut sum = 0f64;
         let mut mt_sum = 0f64;
         for (r, position) in cell_entries(matrix, c) {
@@ -100,17 +100,17 @@ pub(crate) fn compute_gene_qc_for_cells(
     matrix: &SoaCscMatrix,
     keep_cells: Option<&[bool]>,
 ) -> Result<GeneQC> {
-    if keep_cells.is_some_and(|keep| keep.len() != matrix.n_cells) {
+    if keep_cells.is_some_and(|keep| keep.len() != matrix.n_cells()) {
         return Err(Error::invalid("cell mask length does not match CSC"));
     }
     let keep = |&cell: &usize| keep_cells.is_none_or(|mask| mask[cell]);
-    let n_genes = matrix.n_genes;
+    let n_genes = matrix.n_genes();
     if n_genes > u32::MAX as usize {
         return Err(Error::invalid("n_genes exceeds u32::MAX"));
     }
-    let n_cells = matrix.n_cells;
-    let col_ptr = &matrix.col_ptr;
-    let row_idx = &matrix.row_idx;
+    let n_cells = matrix.n_cells();
+    let col_ptr = matrix.col_ptr();
+    let row_idx = matrix.row_idx();
 
     #[cfg(feature = "threads")]
     let n_cells_per_gene: Vec<u32> = {
@@ -121,10 +121,10 @@ pub(crate) fn compute_gene_qc_for_cells(
             .fold(
                 || vec![0u32; n_genes],
                 |mut hist, c| {
-                    let start = col_ptr[c];
-                    let end = col_ptr[c + 1];
+                    let start = col_ptr[c] as usize;
+                    let end = col_ptr[c + 1] as usize;
                     for &r in &row_idx[start..end] {
-                        hist[r] = hist[r].saturating_add(1);
+                        hist[r as usize] = hist[r as usize].saturating_add(1);
                     }
                     hist
                 },
@@ -144,10 +144,10 @@ pub(crate) fn compute_gene_qc_for_cells(
     let n_cells_per_gene: Vec<u32> = {
         let mut n_cells_per_gene = vec![0u32; n_genes];
         for c in (0..n_cells).filter(keep) {
-            let start = col_ptr[c];
-            let end = col_ptr[c + 1];
+            let start = col_ptr[c] as usize;
+            let end = col_ptr[c + 1] as usize;
             for &r in &row_idx[start..end] {
-                n_cells_per_gene[r] = n_cells_per_gene[r].saturating_add(1);
+                n_cells_per_gene[r as usize] = n_cells_per_gene[r as usize].saturating_add(1);
             }
         }
         n_cells_per_gene

@@ -27,9 +27,9 @@ fn rejects_non_mito() {
 fn canonical_counts_and_filtered_metadata_remain_aligned() {
     use kira_scg::Matrix;
     use kira_scg::filter::filter_dataset;
-    use kira_scg::types::{Cell, Dataset, Gene};
+    use kira_scg::types::{Cell, CscInput, Dataset, Gene};
 
-    let matrix = Matrix {
+    let input = || CscInput {
         n_cells: 3,
         n_genes: 3,
         col_ptr: vec![0, 4, 5, 7],
@@ -50,19 +50,19 @@ fn canonical_counts_and_filtered_metadata_remain_aligned() {
         .map(|id| Cell { id: id.into() })
         .collect();
 
-    let mut malformed = matrix.clone();
+    let mut malformed = input();
     malformed.col_ptr[2] = 9;
-    assert!(Dataset::new(malformed, genes.clone(), cells.clone()).is_err());
-    let mut malformed = matrix.clone();
+    assert!(Matrix::try_from(malformed).is_err());
+    let mut malformed = input();
     malformed.values[0] = f32::NAN;
-    assert!(Dataset::new(malformed, genes.clone(), cells.clone()).is_err());
-    let all = Dataset::new(matrix, genes, cells).unwrap();
-    assert_eq!(all.matrix().values, [4.0, 3.0, 9.0, 2.0, 5.0]);
+    assert!(Matrix::try_from(malformed).is_err());
+    let all = Dataset::new(input().try_into().unwrap(), genes, cells).unwrap();
+    assert_eq!(all.matrix().values(), [4.0, 3.0, 9.0, 2.0, 5.0]);
 
     let subset = filter_dataset(all, &[false, true, true], &[true, false, true]).unwrap();
-    assert_eq!(subset.matrix().col_ptr, [0, 1, 2]);
-    assert_eq!(subset.matrix().row_idx, [1, 1]);
-    assert_eq!(subset.matrix().values, [3.0, 5.0]);
+    assert_eq!(subset.matrix().col_ptr(), [0, 1, 2]);
+    assert_eq!(subset.matrix().row_idx(), [1, 1]);
+    assert_eq!(subset.matrix().values(), [3.0, 5.0]);
     assert_eq!(&*subset.genes()[1].id, "c");
     assert_eq!(&*subset.cells()[1].id, "z");
     assert!(filter_dataset(subset, &[true], &[true, true]).is_err());
@@ -95,12 +95,12 @@ fn expression_declarations_prevent_inferred_integer_counts_and_double_normalizat
     assert!(
         matches!(dataset.raw_counts(), Some(RawCounts::Integer([count])) if *count == exact_count)
     );
-    assert_ne!(dataset.matrix().values[0] as u64, exact_count);
+    assert_ne!(dataset.matrix().values()[0] as u64, exact_count);
     let config = NormalizeConfig {
         scale_factor: 100.0,
     };
     run_normalization(&mut dataset, config, false).unwrap();
-    assert_eq!(dataset.matrix().values[0], 100f32.ln_1p());
+    assert_eq!(dataset.matrix().values()[0], 100f32.ln_1p());
     assert!(run_normalization(&mut dataset, config, false).is_err());
 
     let matrix = dataset.matrix().clone();

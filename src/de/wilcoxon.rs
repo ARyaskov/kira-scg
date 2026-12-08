@@ -73,7 +73,7 @@ impl WilcoxonAnalysis<'_, '_> {
             .positions(gene)
             .ok_or_else(|| Error::invalid("Wilcoxon gene index is out of bounds"))?;
         let exact = self.analysis.dataset.integer_expression();
-        let values = &self.analysis.dataset.matrix().values;
+        let values = self.analysis.dataset.matrix().values();
         self.work.clear();
         let zero = if exact.is_some() {
             0

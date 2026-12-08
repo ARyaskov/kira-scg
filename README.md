@@ -21,7 +21,7 @@ The CLI supports
 - Use `cargo build --release --no-default-features` for sequential MEX input, QC, and statistical commands. `threads` enables Rayon, and `hdf5-io` enables Cell Ranger HDF5 and AnnData H5AD input and H5AD export. Each feature can be enabled separately.
 
 ## Input
-`--input` accepts a 10x MEX directory, a Cell Ranger `filtered_feature_bc_matrix.h5` file, or an AnnData `.h5ad` file. MEX discovery supports plain, gzipped, and prefixed files.
+`--input` accepts a 10x MEX directory, a Cell Ranger `filtered_feature_bc_matrix.h5` file, or an AnnData `.h5ad` file. MEX discovery supports plain and gzipped files. A prefixed matrix uses annotations with the same prefix.
 
 A 10x MEX directory contains
 
@@ -100,7 +100,7 @@ See [pseudobulk](docs/PSEUDOBULK.md) and [metadata import](docs/METADATA.md).
 
 ## Runtime notes
 - Set `KIRA_STATS=1` to print per-stage timings.
-- Matrix is stored internally as gene-by-cell CSC (`usize` indices, `f32` values). Duplicate coordinates are summed and explicit zeros are removed. Exact integer expression is available for rank comparisons and count-based outputs. Statistical moments use `f64`.
+- The library exports the validated `kira_scio::SoaCscMatrix` from kira-scio 0.3.0 as `kira_scg::Matrix`. Gene-by-cell CSC uses `u64` offsets, `u32` gene indices, and `f32` values. Exact integer expression is available for rank comparisons and count-based outputs. Statistical moments use `f64`.
 - Load summary reports discovered matrix/features/barcodes paths.
 
 The [benchmark guide](docs/BENCHMARKS.md) includes an offline synthetic generator,

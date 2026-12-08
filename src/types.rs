@@ -139,34 +139,12 @@ impl Dataset {
                 "raw integer counts require an exact integer buffer",
             ));
         }
-        if genes.len() != matrix.n_genes || cells.len() != matrix.n_cells {
+        if genes.len() != matrix.n_genes() || cells.len() != matrix.n_cells() {
             return Err(Error::invalid("CSC dimensions and metadata lengths differ"));
         }
-        let mut matrix = matrix;
-        if matrix
-            .values
-            .iter()
-            .any(|&value| !value.is_finite() || value < 0.0)
-        {
-            return Err(Error::invalid(
-                "CSC expression must be finite and non-negative",
-            ));
+        if matrix.values().iter().any(|&value| value < 0.0) {
+            return Err(Error::invalid("CSC expression must be non-negative"));
         }
-        canonicalize_counts(
-            matrix.n_cells,
-            matrix.n_genes,
-            &mut matrix.col_ptr,
-            &mut matrix.row_idx,
-            &mut matrix.values,
-            |entries| {
-                let sum: f64 = entries.iter().map(|&(_, value)| f64::from(value)).sum();
-                let value = sum as f32;
-                if !value.is_finite() {
-                    return Err(Error::invalid("combined CSC count exceeds f32 range"));
-                }
-                Ok(value)
-            },
-        )?;
         Ok(Self::from_filtered(DatasetParts {
             cell_metadata: CellMetadata::new(cells.len()),
             feature_metadata: CellMetadata::new(genes.len()),
@@ -220,13 +198,13 @@ impl Dataset {
             },
         )?;
         let values = input.values.iter().map(|&value| value as f32).collect();
-        let matrix = SoaCscMatrix {
-            n_cells: input.n_cells,
-            n_genes: input.n_genes,
-            col_ptr: input.col_ptr,
-            row_idx: input.row_idx,
+        let matrix = canonical_matrix(
+            input.n_cells,
+            input.n_genes,
+            input.col_ptr,
+            input.row_idx,
             values,
-        };
+        )?;
         Ok(Self::from_filtered(DatasetParts {
             cell_metadata: CellMetadata::new(cells.len()),
             feature_metadata: CellMetadata::new(genes.len()),
@@ -286,7 +264,7 @@ impl Dataset {
         if let Some(counts) = self.integer_counts() {
             Some(RawCounts::Integer(counts))
         } else if self.expression.scale == ExpressionScale::RawRealCounts {
-            Some(RawCounts::Real(&self.matrix.values))
+            Some(RawCounts::Real(self.matrix.values()))
         } else {
             None
         }
@@ -372,17 +350,17 @@ impl Dataset {
 
     #[inline]
     pub fn n_cells(&self) -> usize {
-        self.matrix.n_cells
+        self.matrix.n_cells()
     }
 
     #[inline]
     pub fn n_genes(&self) -> usize {
-        self.matrix.n_genes
+        self.matrix.n_genes()
     }
 
     #[inline]
     pub fn nnz(&self) -> usize {
-        self.matrix.values.len()
+        self.matrix.values().len()
     }
 }
 
@@ -405,16 +383,56 @@ pub struct CscInput<T> {
     pub values: Vec<T>,
 }
 
-impl From<CscInput<f32>> for SoaCscMatrix {
-    fn from(input: CscInput<f32>) -> Self {
-        Self {
-            n_cells: input.n_cells,
-            n_genes: input.n_genes,
-            col_ptr: input.col_ptr,
-            row_idx: input.row_idx,
-            values: input.values,
+impl TryFrom<CscInput<f32>> for SoaCscMatrix {
+    type Error = Error;
+
+    fn try_from(mut input: CscInput<f32>) -> Result<Self> {
+        if input
+            .values
+            .iter()
+            .any(|&value| !value.is_finite() || value < 0.0)
+        {
+            return Err(Error::invalid(
+                "CSC expression must be finite and non-negative",
+            ));
         }
+        canonicalize_counts(
+            input.n_cells,
+            input.n_genes,
+            &mut input.col_ptr,
+            &mut input.row_idx,
+            &mut input.values,
+            |entries| {
+                let sum: f64 = entries.iter().map(|&(_, value)| f64::from(value)).sum();
+                let value = sum as f32;
+                if !value.is_finite() {
+                    return Err(Error::invalid("combined CSC count exceeds f32 range"));
+                }
+                Ok(value)
+            },
+        )?;
+        canonical_matrix(
+            input.n_cells,
+            input.n_genes,
+            input.col_ptr,
+            input.row_idx,
+            input.values,
+        )
     }
+}
+
+fn canonical_matrix(
+    n_cells: usize,
+    n_genes: usize,
+    col_ptr: Vec<usize>,
+    row_idx: Vec<usize>,
+    values: Vec<f32>,
+) -> Result<SoaCscMatrix> {
+    // The shape check and local canonicalization bound all row indices.
+    let col_ptr = col_ptr.into_iter().map(|offset| offset as u64).collect();
+    let row_idx = row_idx.into_iter().map(|gene| gene as u32).collect();
+    SoaCscMatrix::try_from_csc(n_cells, n_genes, col_ptr, row_idx, values)
+        .map_err(|error| Error::invalid(error.to_string()))
 }
 
 fn canonicalize_counts<T: Copy + Default + PartialEq>(
@@ -425,6 +443,8 @@ fn canonicalize_counts<T: Copy + Default + PartialEq>(
     values: &mut Vec<T>,
     combine: impl Fn(&[(usize, T)]) -> Result<T>,
 ) -> Result<()> {
+    SoaCscMatrix::check_dims(n_cells, n_genes)
+        .map_err(|error| Error::invalid(error.to_string()))?;
     let nnz = values.len();
     if n_cells.checked_add(1) != Some(col_ptr.len())
         || col_ptr.first() != Some(&0)

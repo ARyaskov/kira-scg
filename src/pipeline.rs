@@ -336,7 +336,7 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
 
     let counts =
         (plan.retain_counts && plan.normalization.is_some() && dataset.integer_counts().is_none())
-            .then(|| dataset.matrix().values.clone());
+            .then(|| dataset.matrix().values().to_vec());
     let normalization = if let Some(cfg) = plan.normalization {
         let t_norm = Instant::now();
         let out = run_normalization(&mut dataset, cfg, threads > 1)?;

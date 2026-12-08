@@ -8,12 +8,15 @@ pub struct NormalizeConfig {
     pub scale_factor: f32,
 }
 
-/// In-place library-size scaling + log1p. Single fused pass per column.
+/// Apply library-size scaling and log1p, replacing the matrix on success.
 pub fn log_normalize_csc(
     matrix: &mut SoaCscMatrix,
     scale_factor: f32,
     threads_enabled: bool,
 ) -> Result<()> {
+    if matrix.values().iter().any(|&value| value < 0.0) {
+        return Err(Error::invalid("normalization requires non-negative counts"));
+    }
     log_normalize_with_counts(matrix, None, scale_factor, threads_enabled)
 }
 
@@ -27,42 +30,56 @@ pub(crate) fn log_normalize_with_counts(
         return Err(Error::invalid("scale_factor must be finite and > 0"));
     }
 
-    let col_ptr = &matrix.col_ptr;
-    let values = matrix.values.as_mut_slice();
+    let col_ptr = matrix.col_ptr();
+    let mut values = matrix.values().to_vec();
+    normalize_values(&mut values, col_ptr, counts, scale_factor, threads_enabled);
+    let normalized = SoaCscMatrix::try_from_csc(
+        matrix.n_cells(),
+        matrix.n_genes(),
+        col_ptr.to_vec(),
+        matrix.row_idx().to_vec(),
+        values,
+    )
+    .map_err(|error| Error::invalid(format!("invalid normalized CSC: {error}")))?;
+    *matrix = normalized;
+    Ok(())
+}
+
+fn normalize_values(
+    values: &mut [f32],
+    col_ptr: &[u64],
+    counts: Option<&[u64]>,
+    scale_factor: f32,
+    threads_enabled: bool,
+) {
+    let process = |cell, slice: &mut [f32]| {
+        let count_slice = counts.map(|counts| &counts[column_range(col_ptr, cell)]);
+        process_column(slice, count_slice, scale_factor);
+    };
 
     #[cfg(feature = "threads")]
     {
         use rayon::prelude::*;
         if threads_enabled {
-            let n_cols = matrix.n_cells;
-            let columns = build_column_views(values, col_ptr, n_cols);
-            columns
+            build_column_views(values, col_ptr)
                 .into_par_iter()
                 .enumerate()
-                .for_each(|(cell, slice)| {
-                    let counts = counts.map(|values| &values[col_ptr[cell]..col_ptr[cell + 1]]);
-                    process_column(slice, counts, scale_factor);
-                });
-            return Ok(());
+                .for_each(|(cell, slice)| process(cell, slice));
+            return;
         }
     }
 
     #[cfg(not(feature = "threads"))]
-    {
-        let _ = threads_enabled;
-    }
+    let _ = threads_enabled;
 
-    let n_cols = matrix.n_cells;
-    for c in 0..n_cols {
-        let start = col_ptr[c];
-        let end = col_ptr[c + 1];
-        process_column(
-            &mut values[start..end],
-            counts.map(|v| &v[start..end]),
-            scale_factor,
-        );
+    for cell in 0..col_ptr.len() - 1 {
+        process(cell, &mut values[column_range(col_ptr, cell)]);
     }
-    Ok(())
+}
+
+fn column_range(col_ptr: &[u64], cell: usize) -> std::ops::Range<usize> {
+    // The validated CSC tail bounds every offset by the number of stored values.
+    col_ptr[cell] as usize..col_ptr[cell + 1] as usize
 }
 
 #[inline]
@@ -92,27 +109,14 @@ fn process_column(slice: &mut [f32], counts: Option<&[u64]>, scale_factor: f32) 
 
 /// Disjoint per-column mutable windows via repeated `split_at_mut`. Safe, no aliasing.
 #[cfg(feature = "threads")]
-fn build_column_views<'a>(
-    mut values: &'a mut [f32],
-    col_ptr: &[usize],
-    n_cols: usize,
-) -> Vec<&'a mut [f32]> {
-    let mut out: Vec<&'a mut [f32]> = Vec::with_capacity(n_cols);
-    let mut consumed: usize = 0;
-    for c in 0..n_cols {
-        let start = col_ptr[c];
-        let end = col_ptr[c + 1];
-        debug_assert!(start >= consumed, "col_ptr not monotonic");
-        let skip = start - consumed;
-        if skip > 0 {
-            let (_, rest) = values.split_at_mut(skip);
+fn build_column_views<'a>(mut values: &'a mut [f32], col_ptr: &[u64]) -> Vec<&'a mut [f32]> {
+    col_ptr
+        .windows(2)
+        .map(|offsets| {
+            let (column, rest) =
+                std::mem::take(&mut values).split_at_mut((offsets[1] - offsets[0]) as usize);
             values = rest;
-        }
-        let take = end - start;
-        let (col_slice, rest) = values.split_at_mut(take);
-        values = rest;
-        out.push(col_slice);
-        consumed = end;
-    }
-    out
+            column
+        })
+        .collect()
 }

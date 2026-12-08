@@ -293,23 +293,23 @@ fn write_matrices(file: &hdf5::File, result: &QcResult) -> Result<()> {
     // Gene-by-cell CSC and cell-by-gene CSR use the same index layout.
     let m = dataset.matrix();
     let indices_i32: Vec<i32> = m
-        .row_idx
+        .row_idx()
         .iter()
         .map(|&v| i32::try_from(v).map_err(|_| Error::invalid("indices exceed i32::MAX")))
         .collect::<Result<Vec<_>>>()?;
     let indptr_i64: Vec<i64> = m
-        .col_ptr
+        .col_ptr()
         .iter()
         .map(|&v| i64::try_from(v).map_err(|_| Error::invalid("indptr exceeds i64::MAX")))
         .collect::<Result<Vec<_>>>()?;
 
-    let shape = [m.n_cells as i64, m.n_genes as i64];
+    let shape = [m.n_cells() as i64, m.n_genes() as i64];
     let x = file
         .create_group("X")
         .map_err(|e| Error::hdf5("X/group", e))?;
     match exact {
         Some(counts) if !normalized => write_csr(&x, shape, &indices_i32, &indptr_i64, counts)?,
-        _ => write_csr(&x, shape, &indices_i32, &indptr_i64, &m.values)?,
+        _ => write_csr(&x, shape, &indices_i32, &indptr_i64, m.values())?,
     }
     if normalized {
         let layers = file

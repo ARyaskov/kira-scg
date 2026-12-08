@@ -77,24 +77,38 @@ H5AD annotations with `--group-by`. To benchmark pseudobulk, provide
 a categorical biological sample identifier named `sample_id` and select a
 layer with exact integer count provenance.
 
-## Observed results
+## Measured migration results
 
-One runtime measurement per public input and build, using the host and PCA
-configuration in [PCA optimization](PCA_OPTIMIZATION.md). CPU time is the sum
-of user and system CPU time. The reference was built from
-`29f0dd5273afbe6d47a0c9573f298079da5e3c69`.
+Both release binaries were built with Rust 1.100.0 on Linux x86-64
+with an Intel Core i7-12700. The reference is kira-scg commit
+`8caaeca` with kira-scio 0.1.0. The migrated build uses kira-scio 0.3.0.
+Each workload ran twice per version on the same input. The second pair
+used the reverse run order.
+The table reports elapsed wall-time ranges and the maximum process RSS
+observed in those two runs. PCA and marker commands requested four threads.
 
-| Dataset | Cells | Stored entries | Build | Wall (s) | CPU (s) | PCA phase (s) | Peak RSS (KiB) |
-| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
-| PBMC3k | 2,700 | 2,286,884 | Baseline | 0.409 | 0.986 | 0.201 | 109,636 |
-| PBMC3k | 2,700 | 2,286,884 | Optimized | 0.295 | 0.470 | 0.073 | 110,348 |
-| PBMC68k | 68,579 | 37,323,295 | Baseline | 5.310 | 11.513 | 2.052 | 1,223,088 |
-| PBMC68k | 68,579 | 37,323,295 | Optimized | 4.064 | 6.045 | 0.767 | 1,224,056 |
+| Workload | Cells | Stored entries | Wall 0.1.0 (s) | Wall 0.3.0 (s) | Peak RSS 0.1.0 (KiB) | Peak RSS 0.3.0 (KiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PBMC3k PCA | 2,700 | 2,286,884 | 0.286-0.300 | 0.298-0.349 | 111,476 | 87,616 |
+| PBMC68k PCA | 68,579 | 37,323,295 | 4.116-4.435 | 4.208-4.262 | 1,224,904 | 1,224,376 |
+| Synthetic PCA | 20,000 | 1,200,000 | 0.167-0.246 | 0.174-0.178 | 56,184 | 50,244 |
+| Synthetic PCA | 1,000,000 | 8,000,000 | 3.482-3.593 | 3.535-3.576 | 1,478,080 | 1,446,348 |
+| Synthetic Welch | 1,000,000 | 8,000,000 | 1.484-1.557 | 1.530-1.543 | 400,072 | 367,548 |
+| Synthetic Wilcoxon | 1,000,000 | 8,000,000 | 1.509-1.540 | 1.600-1.649 | 400,096 | 367,736 |
+| Synthetic pseudobulk | 1,000,000 | 8,000,000 | 1.586-1.682 | 1.597-1.631 | 398,020 | 365,516 |
 
-Synthetic PCA measurements include 1,000,000 cells and 2,000 selected features.
-Marker and pseudobulk measurements are in [statistics](STATISTICS.md) and
-[pseudobulk](PSEUDOBULK.md). The two larger public datasets are reproduction
-configurations. The measured million-cell runs use the synthetic fixture.
+The million-cell PCA phase took 2.588-2.636 s with 0.1.0
+and 2.547-2.571 s with 0.3.0. Its normalization phase
+took 14-15 ms and 49-50 ms, respectively.
+Normalization now builds and validates a replacement CSC matrix before
+releasing the original. The benchmark inputs are unpacked MEX files.
+PCA summaries, Welch and Wilcoxon marker tables, and pseudobulk Matrix
+Market counts matched byte for byte across versions and runs.
+
+The Tabula Muris Senis and public million-cell inputs remain reproduction
+configurations. See [PCA optimization](PCA_OPTIMIZATION.md) for the original
+projection comparison and [statistics](STATISTICS.md) and
+[pseudobulk](PSEUDOBULK.md) for the original kernel comparisons.
 
 ## Scientific reference checks
 
@@ -121,14 +135,13 @@ tools may assign different p-values to those genes.
 
 ## Remaining profiling work
 
-On the million-cell fixture, the four blocked sparse products accounted for
-370 to 462 ms of the 2.59 to 2.78 second PCA phase. Measure orthogonalization,
-SVD, score multiplication, and result materialization separately before
-choosing the next PCA optimization. Peak RSS was about 1.41 GiB in both
-builds, so memory work should track overlapping sketch and score buffers.
+With kira-scio 0.3.0, the four sparse projections in the million-cell PCA
+workload accounted for 359-366 ms of the PCA phase. Input loading
+took 773-786 ms. Measure QR, SVD, score multiplication, and
+result materialization separately to localize the rest of the PCA phase.
 
-The million-cell marker index and tests accounted for 143 ms of the 1.54
-second command, and pseudobulk aggregation accounted for 21 ms of its 1.35
-second command. Time decoding and barcode alignment separately to localize
-the remaining cost. For large numbers of contrasts, measure the family and
-ranking buffers independently of the gene index.
+The million-cell Wilcoxon tests took 63-73 ms, and pseudobulk
+aggregation took 22 ms in both runs. Time decoding and barcode
+alignment separately to localize the remaining command time. For a larger
+number of contrasts, measure the correction and ranking buffers independently
+of the gene index.

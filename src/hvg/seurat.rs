@@ -11,7 +11,7 @@ pub(super) fn run(matrix: &SoaCscMatrix, top_n: usize, bins: usize) -> Result<HV
         return Err(crate::Error::invalid("hvg_bins must be > 0"));
     }
 
-    if matrix.n_cells == 0 {
+    if matrix.n_cells() == 0 {
         return Err(crate::Error::invalid("n_cells is zero"));
     }
     // Undo log1p for dispersion. Add the implicit zeros analytically.
@@ -21,7 +21,7 @@ pub(super) fn run(matrix: &SoaCscMatrix, top_n: usize, bins: usize) -> Result<HV
     let mut dispersions = Vec::with_capacity(genes.len());
     for gene in genes {
         let gene = gene
-            .with_zeros(matrix.n_cells)
+            .with_zeros(matrix.n_cells())
             .ok_or_else(|| crate::Error::invalid("gene has more stored entries than cells"))?;
         let mean = gene.mean().unwrap_or_default();
         let variance = gene.sample_variance().unwrap_or_default();
@@ -78,8 +78,8 @@ pub(super) fn run(matrix: &SoaCscMatrix, top_n: usize, bins: usize) -> Result<HV
         .filter(|(_, score)| !score.is_nan())
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut highly_variable = vec![false; matrix.n_genes];
-    let mut highly_variable_rank = vec![-1; matrix.n_genes];
+    let mut highly_variable = vec![false; matrix.n_genes()];
+    let mut highly_variable_rank = vec![-1; matrix.n_genes()];
     if let Some(cutoff) = top_n.min(ranked.len()).checked_sub(1).map(|i| ranked[i].1) {
         for (rank, &(gene, _)) in ranked
             .iter()

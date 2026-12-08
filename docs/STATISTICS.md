@@ -90,6 +90,9 @@ genes for each contrast, and output ranking stores candidates that match the
 selection filters. These buffers can dominate memory when there are many
 contrasts or selection criteria are broad.
 
+This historical kernel comparison used kira-scio 0.1.0. See
+[current benchmarks](BENCHMARKS.md) for measurements on kira-scio 0.3.0.
+
 For a synthetic million-cell, 2,000-gene, eight-group run with 8 million nonzeros,
 the Wilcoxon command took 1.74 s before parallel batching and 1.54 s after it,
 with peak RSS of 398,872 and 398,564 KiB. Both commands used four requested
