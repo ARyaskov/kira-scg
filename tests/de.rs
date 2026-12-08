@@ -133,3 +133,78 @@ fn fold_change_requires_a_valid_scale_and_pseudocount() {
             .is_err()
     );
 }
+
+fn summarize(values: &[f64]) -> kira_scg::de::GroupStatistics {
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let expressing = values.iter().filter(|&&value| value != 0.0).count();
+    kira_scg::de::GroupStatistics {
+        size: values.len(),
+        expressing,
+        mean,
+        sample_variance: (values.len() >= 2)
+            .then(|| values.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)),
+        detected_fraction: expressing as f64 / n,
+    }
+}
+
+#[test]
+fn welch_matches_scipy_for_unequal_size_and_extreme_tails() {
+    use kira_scg::de::{Alternative, TestStatus, welch};
+
+    let a = summarize(&[0.0, 2.0, 3.0, 8.0, 0.0]);
+    let b = summarize(&[0.0, 1.0, 0.0, 0.0, 4.0, 2.0, 0.0]);
+    for (alternative, expected) in [
+        (Alternative::TwoSided, 0.3553519230868199),
+        (Alternative::Greater, 0.17767596154340995),
+        (Alternative::Less, 0.8223240384565901),
+    ] {
+        let result = welch(a, b, alternative);
+        assert_eq!(result.status, TestStatus::Ok);
+        assert!((result.statistic.unwrap() - 1.0132807942097979).abs() < 1e-12);
+        assert!((result.degrees_of_freedom.unwrap() - 5.246530469355605).abs() < 1e-12);
+        assert!((result.p_value.unwrap() - expected).abs() < 1e-12);
+    }
+    let a = summarize(
+        &(0..60)
+            .map(|i| 50.0 + f64::from(i) / 59.0)
+            .collect::<Vec<_>>(),
+    );
+    let b = summarize(
+        &(0..50)
+            .map(|i| 0.1 * f64::from(i) / 49.0)
+            .collect::<Vec<_>>(),
+    );
+    let result = welch(a, b, Alternative::TwoSided);
+    assert_eq!(result.status, TestStatus::Ok);
+    assert!((result.p_value.unwrap() / 2.575886831998865e-136 - 1.0).abs() < 1e-10);
+}
+
+#[test]
+fn welch_reports_undefined_or_invalid_inputs() {
+    use kira_scg::de::{Alternative, TestStatus, welch};
+
+    let constant = summarize(&[2.0, 2.0]);
+    let single = summarize(&[3.0]);
+    let zero = summarize(&[0.0, 0.0]);
+    let expressed = summarize(&[0.0, 2.0, 3.0, 0.0]);
+    assert_eq!(
+        welch(single, zero, Alternative::TwoSided).status,
+        TestStatus::InsufficientObservations
+    );
+    for group in [constant, zero] {
+        let result = welch(group, zero, Alternative::TwoSided);
+        assert_eq!(result.status, TestStatus::ZeroVariance);
+        assert_eq!(result.p_value, None);
+    }
+    assert_eq!(
+        welch(constant, expressed, Alternative::TwoSided).status,
+        TestStatus::Ok
+    );
+    let mut invalid = expressed;
+    invalid.sample_variance = Some(f64::NAN);
+    assert_eq!(
+        welch(constant, invalid, Alternative::TwoSided).status,
+        TestStatus::InvalidInput
+    );
+}

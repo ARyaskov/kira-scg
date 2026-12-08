@@ -7,6 +7,39 @@ use crate::stats::{GeneIndex, Moments};
 use crate::types::{Dataset, ExpressionScale};
 use crate::{Error, Result};
 
+mod welch;
+
+pub use welch::{WelchResult, welch};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Alternative {
+    #[default]
+    TwoSided,
+    Greater,
+    Less,
+}
+
+impl Alternative {
+    fn p_value(self, statistic: f64, upper_tail_at_abs: f64) -> f64 {
+        match self {
+            Self::TwoSided => 2.0 * upper_tail_at_abs,
+            Self::Greater if statistic >= 0.0 => upper_tail_at_abs,
+            Self::Less if statistic <= 0.0 => upper_tail_at_abs,
+            Self::Greater | Self::Less => 1.0 - upper_tail_at_abs,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestStatus {
+    Ok,
+    InsufficientObservations,
+    ZeroVariance,
+    InvalidInput,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Comparison {
     pub group: usize,

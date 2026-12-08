@@ -44,3 +44,19 @@ before dividing by each group's size, so unequal group sizes can yield a
 pseudocount-induced effect for a gene with no expression in either group.
 Effect sizes use all genes by default. Unknown and other transformed scales
 support summary statistics but have no defined fold change.
+
+## Welch testing
+
+Welch testing compares the difference of stored-scale means to its standard
+error, `sqrt(s_A^2/n_A + s_B^2/n_B)`, using Welch-Satterthwaite degrees of
+freedom. The calculation scales the two standard-error terms before forming
+the degrees of freedom. Student's t survival probabilities provide direct
+small-tail evaluation. Two-sided, greater, and less alternatives orient the
+difference as group minus reference.
+
+Each group needs at least two observations. A test with one zero variance
+and one positive variance is valid. Two zero variances give a zero standard
+error and an undefined test, even when the means differ. These rows carry a
+status and missing statistic and p-value. SciPy and Scanpy apply different
+conventions for some degenerate tests. Nondegenerate fixture expectations use
+SciPy's unequal-variance test, including a two-sided p-value near 2.6e-136.
