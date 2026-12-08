@@ -1,11 +1,13 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::time::Instant;
 
 use kira_scg::cli::{CountFormat, PseudobulkArgs};
 use kira_scg::export::export_pseudobulk_h5ad;
 use kira_scg::input::load_with_options;
 use kira_scg::output::{prepare_output_paths, write_atomic, write_json};
+use kira_scg::pipeline::log_step;
 use kira_scg::pseudobulk::{Pseudobulk, PseudobulkConfig, aggregate};
 use kira_scg::types::Gene;
 use kira_scg::{Error, Result};
@@ -29,7 +31,9 @@ pub fn run(args: PseudobulkArgs) -> Result<()> {
         condition_column: args.condition_column,
         allow_mixed_samples: args.allow_mixed_samples,
     };
+    let started = Instant::now();
     let result = aggregate(&loaded.dataset, &groups, &config)?;
+    log_step("pseudobulk-aggregate", started, "");
     let matrix_market = args.out.join("counts.mtx");
     let tsv = args.out.join("counts.tsv");
     let samples = args.out.join("samples.tsv");

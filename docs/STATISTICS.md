@@ -77,3 +77,23 @@ uncorrected and the p-value can optionally use a half-rank continuity
 correction. With tie correction, entirely tied expression has U equal to half
 the pair count and AUROC equal to 0.5, with a zero-variance status and missing
 z-score and p-value. Empty groups have no statistic. These are asymptotic tests.
+
+## Parallel marker analysis
+
+Threaded builds can process genes in parallel. Workers have their own reusable
+group and rank workspaces and read the same gene index. Rows are consumed in
+gene order after each batch, so the output order and test calculations match
+the sequential path. Small datasets or workloads with few genes use one
+workspace. Concurrent batches hold approximately 8,192 result rows, in addition
+to the workspace arrays. Family-level correction still stores p-values across
+genes for each contrast, and output ranking stores candidates that match the
+selection filters. These buffers can dominate memory when there are many
+contrasts or selection criteria are broad.
+
+For a synthetic million-cell, 2,000-gene, eight-group run with 8 million nonzeros,
+the Wilcoxon command took 1.74 s before parallel batching and 1.54 s after it,
+with peak RSS of 398,872 and 398,564 KiB. Both commands used four requested
+threads, 20 markers per contrast, and produced byte-identical marker tables.
+The optimized gene index took 72 ms and the testing batches 71 ms. These are
+single timed runs of release binaries on the host described in
+[PCA optimization](PCA_OPTIMIZATION.md).

@@ -612,3 +612,67 @@ fn pseudobulk_preserves_exact_counts_and_protects_replicates() {
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("library size overflow"));
 }
+
+#[cfg(feature = "threads")]
+#[test]
+fn markers_parallel_batches_preserve_results_and_gene_order() {
+    use std::fmt::Write;
+
+    let scratch = scratch();
+    let input = scratch.join("mex");
+    fs::create_dir(&input).unwrap();
+    let cells = 800;
+    let genes = 70;
+    let mut barcodes = String::new();
+    let mut features = String::new();
+    let mut annotations = String::from("barcode\tcluster\n");
+    let mut matrix = format!(
+        "%%MatrixMarket matrix coordinate integer general\n{genes} {cells} {}\n",
+        cells * genes
+    );
+    for gene in 1..=genes {
+        writeln!(features, "g{gene}\tGene{gene}").unwrap();
+    }
+    for cell in 1..=cells {
+        let cluster = cell % 4;
+        writeln!(barcodes, "c{cell}").unwrap();
+        writeln!(annotations, "c{cell}\tcluster{cluster}").unwrap();
+        for gene in 1..=genes {
+            let count = 1 + (cell + gene * cluster) % (gene % 13 + 2);
+            writeln!(matrix, "{gene} {cell} {count}").unwrap();
+        }
+    }
+    fs::write(input.join("barcodes.tsv"), barcodes).unwrap();
+    fs::write(input.join("genes.tsv"), features).unwrap();
+    fs::write(input.join("matrix.mtx"), matrix).unwrap();
+    let metadata = scratch.join("metadata.tsv");
+    fs::write(&metadata, annotations).unwrap();
+    for method in ["welch", "wilcoxon"] {
+        let run = |threads: &str| {
+            let output = scratch.join(format!("{method}-{threads}"));
+            let process = cli()
+                .args([
+                    "markers",
+                    "--group-by",
+                    "cluster",
+                    "--threads",
+                    threads,
+                    "--method",
+                    method,
+                    "--top",
+                    "12",
+                ])
+                .arg("--input")
+                .arg(&input)
+                .arg("--metadata")
+                .arg(&metadata)
+                .arg("--out")
+                .arg(&output)
+                .output()
+                .unwrap();
+            assert!(process.status.success(), "{process:?}");
+            fs::read(output.join("markers.tsv")).unwrap()
+        };
+        assert_eq!(run("1"), run("4"));
+    }
+}

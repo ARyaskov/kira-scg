@@ -83,17 +83,26 @@ pub fn aggregate(
     let donor = optional_categorical(dataset, config.donor_column.as_deref(), "donor_id")?;
     let condition = optional_categorical(dataset, config.condition_column.as_deref(), "condition")?;
 
-    let mut accumulators: Vec<_> = groups
+    let eligible = groups
         .groups()
         .iter()
-        .map(|group| (group.size >= config.min_cells).then(SampleAccumulator::default))
-        .collect();
-    let excluded_small_groups = accumulators.iter().filter(|acc| acc.is_none()).count();
-    if excluded_small_groups == accumulators.len() {
+        .filter(|group| group.size >= config.min_cells)
+        .count();
+    let excluded_small_groups = groups.groups().len() - eligible;
+    if eligible == 0 {
         return Err(Error::invalid(
             "no pseudobulk groups satisfy the minimum cell count",
         ));
     }
+    let dense = prefer_dense(dataset.n_genes(), eligible, dataset.nnz());
+    let mut accumulators: Vec<_> = groups
+        .groups()
+        .iter()
+        .map(|group| {
+            (group.size >= config.min_cells)
+                .then(|| SampleAccumulator::new(dataset.n_genes(), dense))
+        })
+        .collect();
     let mut unassigned_cells = 0;
     for (cell, assignment) in groups.iter().enumerate() {
         let Some(group) = assignment else {
@@ -103,15 +112,12 @@ pub fn aggregate(
         let Some(acc) = &mut accumulators[group] else {
             continue;
         };
-        let sample_id = sample
-            .value(cell)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                Error::invalid(format!(
-                    "missing sample identity for cell {}",
-                    dataset.cells()[cell].id
-                ))
-            })?;
+        let sample_id = code_at(sample, cell).ok_or_else(|| {
+            Error::invalid(format!(
+                "missing sample identity for cell {}",
+                dataset.cells()[cell].id
+            ))
+        })?;
         acc.sample_ids.insert(sample_id);
         if acc.sample_ids.len() > 1 && !config.allow_mixed_samples {
             return Err(Error::invalid(format!(
@@ -134,41 +140,44 @@ pub fn aggregate(
             &groups.groups()[group].labels,
         )?;
         for (gene, position) in cell_entries(dataset.matrix(), cell) {
-            let count = counts[position];
-            let entry = acc.counts.entry(gene).or_default();
-            *entry = entry.checked_add(count).ok_or_else(|| {
+            let entry = acc.counts.entry(gene);
+            *entry = entry.checked_add(counts[position]).ok_or_else(|| {
                 Error::invalid(format!(
                     "pseudobulk gene count overflow for {}",
                     dataset.genes()[gene].id
                 ))
             })?;
-            acc.library_size = acc
-                .library_size
-                .checked_add(count)
-                .ok_or_else(|| Error::invalid("pseudobulk library size overflow"))?;
         }
     }
-    let samples = accumulators
-        .into_iter()
-        .zip(groups.groups())
-        .enumerate()
-        .filter_map(|(id, (acc, group))| {
-            acc.map(|acc| {
-                let mut counts: Vec<_> = acc.counts.into_iter().collect();
-                counts.sort_unstable_by_key(|&(gene, _)| gene);
-                PseudobulkSample {
-                    id: format!("pseudobulk_{}", id + 1),
-                    labels: group.labels.clone(),
-                    n_cells: group.size,
-                    library_size: acc.library_size,
-                    sample_ids: acc.sample_ids.into_iter().map(str::to_owned).collect(),
-                    donor: acc.donor.map(str::to_owned),
-                    condition: acc.condition.map(str::to_owned),
-                    counts,
-                }
-            })
-        })
-        .collect();
+    let mut samples = Vec::with_capacity(eligible);
+    for (id, (acc, group)) in accumulators.into_iter().zip(groups.groups()).enumerate() {
+        let Some(acc) = acc else { continue };
+        let counts = acc.counts.into_sorted();
+        let library_size = counts.iter().try_fold(0u64, |sum, &(_, count)| {
+            sum.checked_add(count)
+                .ok_or_else(|| Error::invalid("pseudobulk library size overflow"))
+        })?;
+        let mut sample_ids: Vec<_> = acc
+            .sample_ids
+            .into_iter()
+            .map(|code| sample.categories()[code].clone())
+            .collect();
+        sample_ids.sort_unstable();
+        samples.push(PseudobulkSample {
+            id: format!("pseudobulk_{}", id + 1),
+            labels: group.labels.clone(),
+            n_cells: group.size,
+            library_size,
+            sample_ids,
+            donor: donor
+                .zip(acc.donor)
+                .map(|(col, code)| col.categories()[code].clone()),
+            condition: condition
+                .zip(acc.condition)
+                .map(|(col, code)| col.categories()[code].clone()),
+            counts,
+        });
+    }
     Ok(Pseudobulk {
         n_genes: dataset.n_genes(),
         samples,
@@ -177,13 +186,68 @@ pub fn aggregate(
     })
 }
 
-#[derive(Default)]
-struct SampleAccumulator<'a> {
-    counts: HashMap<usize, u64>,
-    library_size: u64,
-    sample_ids: BTreeSet<&'a str>,
-    donor: Option<&'a str>,
-    condition: Option<&'a str>,
+const MAX_DENSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn prefer_dense(genes: usize, groups: usize, nnz: usize) -> bool {
+    genes
+        .checked_mul(groups)
+        .is_some_and(|size| size <= MAX_DENSE_BYTES / size_of::<u64>() && size <= nnz)
+}
+
+enum CountBuffer {
+    Dense(Vec<u64>),
+    Sparse(HashMap<usize, u64>),
+}
+
+impl CountBuffer {
+    fn entry(&mut self, gene: usize) -> &mut u64 {
+        match self {
+            Self::Dense(counts) => &mut counts[gene],
+            Self::Sparse(counts) => counts.entry(gene).or_default(),
+        }
+    }
+
+    fn into_sorted(self) -> Vec<(usize, u64)> {
+        match self {
+            Self::Dense(counts) => counts
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, count)| count != 0)
+                .collect(),
+            Self::Sparse(counts) => {
+                let mut counts: Vec<_> = counts.into_iter().collect();
+                counts.sort_unstable_by_key(|&(gene, _)| gene);
+                counts
+            }
+        }
+    }
+}
+
+struct SampleAccumulator {
+    counts: CountBuffer,
+    sample_ids: BTreeSet<usize>,
+    donor: Option<usize>,
+    condition: Option<usize>,
+}
+
+impl SampleAccumulator {
+    fn new(genes: usize, dense: bool) -> Self {
+        Self {
+            counts: if dense {
+                CountBuffer::Dense(vec![0; genes])
+            } else {
+                CountBuffer::Sparse(HashMap::new())
+            },
+            sample_ids: BTreeSet::new(),
+            donor: None,
+            condition: None,
+        }
+    }
+}
+
+fn code_at(column: &Categorical, cell: usize) -> Option<usize> {
+    let code = usize::try_from(column.codes()[cell]).ok()?;
+    (!column.categories()[code].is_empty()).then_some(code)
 }
 
 fn categorical<'a>(dataset: &'a Dataset, name: &str) -> Result<&'a Categorical> {
@@ -206,17 +270,17 @@ fn optional_categorical<'a>(
     }
 }
 
-fn assign_annotation<'a>(
-    column: Option<&'a Categorical>,
+fn assign_annotation(
+    column: Option<&Categorical>,
     cell: usize,
-    saved: &mut Option<&'a str>,
+    saved: &mut Option<usize>,
     field: &str,
     group: &[String],
 ) -> Result<()> {
     let Some(column) = column else {
         return Ok(());
     };
-    let value = column.value(cell).filter(|value| !value.is_empty());
+    let value = code_at(column, cell);
     if value.is_none() || (saved.is_some() && *saved != value) {
         return Err(Error::invalid(format!(
             "missing or inconsistent {field} in pseudobulk group {group:?}"

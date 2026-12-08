@@ -1,12 +1,15 @@
 //! Corrected, deterministically ranked exploratory cell-level markers.
 
+use std::time::Instant;
+
 use serde::Serialize;
 
 use crate::de::{
-    Alternative, Contrasts, DifferentialExpression, EffectConfig, GeneEffect, TestStatus,
-    WilcoxonOptions, welch,
+    Alternative, Contrasts, DifferentialExpression, EffectConfig, EffectWorkspace, GeneEffect,
+    TestStatus, WilcoxonAnalysis, WilcoxonOptions, welch,
 };
 use crate::metadata::GroupAssignments;
+use crate::pipeline::log_step;
 use crate::types::Dataset;
 use crate::{Error, Result};
 
@@ -155,18 +158,9 @@ pub fn discover(
 ) -> Result<MarkerResults> {
     config.validate(dataset)?;
     let comparisons = contrasts.comparisons(groups)?;
+    let started = Instant::now();
     let analysis = DifferentialExpression::new(dataset, groups)?;
-    let mut wilcoxon = match config.method {
-        Method::Welch => None,
-        Method::Wilcoxon => Some(analysis.wilcoxon(
-            contrasts,
-            WilcoxonOptions {
-                alternative: config.alternative,
-                tie_correction: config.tie_correction,
-                continuity_correction: config.continuity_correction,
-            },
-        )?),
-    };
+    log_step("markers-index", started, "");
     let mut families: Vec<_> = comparisons
         .iter()
         .map(|_| Vec::<Option<f64>>::new())
@@ -179,44 +173,24 @@ pub fn discover(
             markers: Vec::new(),
         })
         .collect();
-    analysis.for_each_gene(contrasts, config.fold_change, |gene, effects| {
-        let ranks = wilcoxon
-            .as_mut()
-            .map(|analysis| analysis.gene(gene))
-            .transpose()?;
-        for (index, &effect) in effects.iter().enumerate() {
-            let mut marker = Marker {
-                gene,
-                effect,
-                statistic: None,
-                u: None,
-                z_score: None,
-                auroc: None,
-                p_value: None,
-                p_adjusted: None,
-                status: TestStatus::Ok,
-            };
-            if let Some(ranks) = ranks {
-                let rank = ranks[index];
-                marker.statistic = rank.z_score;
-                marker.z_score = rank.z_score;
-                marker.u = rank.u;
-                marker.auroc = rank.auroc;
-                marker.p_value = rank.p_value;
-                marker.status = rank.status;
-            } else {
-                let result = welch(effect.group, effect.reference, config.alternative);
-                marker.statistic = result.statistic;
-                marker.p_value = result.p_value;
-                marker.status = result.status;
+    let started = Instant::now();
+    test_genes(
+        dataset,
+        &analysis,
+        contrasts,
+        config,
+        output.len(),
+        |markers| {
+            for (index, &marker) in markers.iter().enumerate() {
+                families[index].push(marker.p_value);
+                if passes_filters(&marker, config) {
+                    output[index].markers.push(marker);
+                }
             }
-            families[index].push(marker.p_value);
-            if passes_filters(&marker, config) {
-                output[index].markers.push(marker);
-            }
-        }
-        Ok(())
-    })?;
+        },
+    )?;
+    log_step("markers-tests", started, "");
+    let started = Instant::now();
     for (contrast, p_values) in output.iter_mut().zip(families) {
         contrast.n_tests = p_values.iter().flatten().count();
         let adjusted = adjust_p_values(&p_values, config.adjustment)?;
@@ -243,7 +217,130 @@ pub fn discover(
         }
         contrast.markers.sort_unstable_by(compare);
     }
+    log_step("markers-adjust", started, "");
     Ok(MarkerResults { contrasts: output })
+}
+
+struct MarkerWorkspace<'a, 'data> {
+    effects: EffectWorkspace<'a, 'data>,
+    ranks: Option<WilcoxonAnalysis<'a, 'data>>,
+    alternative: Alternative,
+}
+
+impl<'a, 'data> MarkerWorkspace<'a, 'data> {
+    fn new(
+        analysis: &'a DifferentialExpression<'data>,
+        contrasts: Contrasts,
+        config: &MarkerConfig,
+    ) -> Result<Self> {
+        let effects = analysis.effects(contrasts, config.fold_change)?;
+        let ranks = match config.method {
+            Method::Welch => None,
+            Method::Wilcoxon => Some(analysis.wilcoxon(
+                contrasts,
+                WilcoxonOptions {
+                    alternative: config.alternative,
+                    tie_correction: config.tie_correction,
+                    continuity_correction: config.continuity_correction,
+                },
+            )?),
+        };
+        Ok(Self {
+            effects,
+            ranks,
+            alternative: config.alternative,
+        })
+    }
+
+    fn gene(&mut self, gene: usize, output: &mut Vec<Marker>) -> Result<()> {
+        let effects = self.effects.gene(gene)?;
+        let ranks = self
+            .ranks
+            .as_mut()
+            .map(|analysis| analysis.gene(gene))
+            .transpose()?;
+        output.extend(effects.iter().enumerate().map(|(index, &effect)| {
+            if let Some(ranks) = ranks {
+                let rank = ranks[index];
+                Marker {
+                    gene,
+                    effect,
+                    statistic: rank.z_score,
+                    z_score: rank.z_score,
+                    u: rank.u,
+                    auroc: rank.auroc,
+                    p_value: rank.p_value,
+                    p_adjusted: None,
+                    status: rank.status,
+                }
+            } else {
+                let result = welch(effect.group, effect.reference, self.alternative);
+                Marker {
+                    gene,
+                    effect,
+                    statistic: result.statistic,
+                    z_score: None,
+                    u: None,
+                    auroc: None,
+                    p_value: result.p_value,
+                    p_adjusted: None,
+                    status: result.status,
+                }
+            }
+        }));
+        Ok(())
+    }
+}
+
+fn test_genes(
+    dataset: &Dataset,
+    analysis: &DifferentialExpression<'_>,
+    contrasts: Contrasts,
+    config: &MarkerConfig,
+    comparisons: usize,
+    mut visit: impl FnMut(&[Marker]),
+) -> Result<()> {
+    let make = || MarkerWorkspace::new(analysis, contrasts, config);
+    #[cfg(feature = "threads")]
+    {
+        const BATCH_ROWS: usize = 8192;
+        let workers = rayon::current_num_threads()
+            .min(16)
+            .min((BATCH_ROWS / comparisons).max(1));
+        if workers > 1 && dataset.n_genes() >= 64 && dataset.nnz() >= 50_000 {
+            use rayon::prelude::*;
+            let per_worker = (BATCH_ROWS / comparisons / workers).clamp(1, 128);
+            let mut workspaces = (0..workers)
+                .map(|_| Ok((make()?, Vec::with_capacity(per_worker * comparisons))))
+                .collect::<Result<Vec<_>>>()?;
+            for batch in (0..dataset.n_genes()).step_by(workers * per_worker) {
+                workspaces.par_iter_mut().enumerate().try_for_each(
+                    |(index, (work, output))| -> Result<()> {
+                        output.clear();
+                        let first = batch + index * per_worker;
+                        for gene in first..(first + per_worker).min(dataset.n_genes()) {
+                            work.gene(gene, output)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                for (_, rows) in &workspaces {
+                    for gene in rows.chunks_exact(comparisons) {
+                        visit(gene);
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    let mut workspace = make()?;
+    let mut rows = Vec::with_capacity(comparisons);
+    for gene in 0..dataset.n_genes() {
+        rows.clear();
+        workspace.gene(gene, &mut rows)?;
+        visit(&rows);
+    }
+    Ok(())
 }
 
 fn passes_filters(marker: &Marker, config: &MarkerConfig) -> bool {

@@ -34,9 +34,19 @@ Matrix Market and TSV use decimal integers. Downstream readers with signed
 64-bit or double-precision limits can represent a smaller integer range than
 these files.
 
-The kernel scans each retained cell's CSC entries once and uses a sparse
-per-group accumulator. Memory grows with the number of nonzero aggregate
-gene/sample pairs. Group order and gene order are deterministic.
+The kernel scans each retained cell's CSC entries once. It uses direct
+integer indexing when the full accumulator costs at most 4 MiB and there
+are at least as many stored input entries as possible aggregate pairs.
+Otherwise, it uses a sparse count map per group. Sample, donor, and condition
+consistency checks compare dictionary codes, and library totals are checked
+over the aggregated counts. Group and gene order are deterministic.
+
+On the synthetic million-cell fixture with 2,000 genes, 8 million input
+entries, and 128 cell-type/sample groups, sparse-only accumulation took 1.66 s
+end to end and adaptive accumulation took 1.35 s. Peak RSS was 397,020 and
+396,840 KiB. The optimized aggregation phase took 21 ms, and both commands
+produced byte-identical Matrix Market files. These are single timed runs of
+release binaries on the host described in [PCA optimization](PCA_OPTIMIZATION.md).
 
 Pseudobulk produces samples for tools such as DESeq2, edgeR, and limma-voom.
 Condition-level inference still requires an appropriate design with

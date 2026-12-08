@@ -158,6 +158,18 @@ impl<'a> DifferentialExpression<'a> {
         fold_change: Option<EffectConfig>,
         mut visit: impl FnMut(usize, &[GeneEffect]) -> Result<()>,
     ) -> Result<()> {
+        let mut workspace = self.effects(contrasts, fold_change)?;
+        for gene in 0..self.dataset.n_genes() {
+            visit(gene, workspace.gene(gene)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn effects(
+        &self,
+        contrasts: Contrasts,
+        fold_change: Option<EffectConfig>,
+    ) -> Result<EffectWorkspace<'_, 'a>> {
         let comparisons = contrasts.comparisons(self.groups)?;
         let scale = self.dataset.expression().scale;
         if let Some(config) = fold_change {
@@ -178,34 +190,55 @@ impl<'a> DifferentialExpression<'a> {
         };
         let back_transform =
             log_factor.filter(|_| fold_change.is_some_and(|c| c.convention == FoldChange::Seurat));
-        let mut work = Workspace::new(self.groups.groups().len(), &comparisons);
-        let mut results = Vec::with_capacity(comparisons.len());
-        for gene in 0..self.dataset.n_genes() {
-            work.populate(self, gene, back_transform);
-            results.clear();
-            for &comparison in &comparisons {
-                let group = work.groups[comparison.group];
-                let reference = match comparison.reference {
-                    Some(id) => work.groups[id],
-                    None => {
-                        let mut prefix = work.prefix[comparison.group];
-                        prefix.merge(work.suffix[comparison.group]);
-                        prefix
-                    }
-                };
-                results.push(GeneEffect {
-                    comparison,
-                    group: group.statistics(),
-                    reference: reference.statistics(),
-                    mean_difference: group.mean() - reference.mean(),
-                    log2_fold_change: fold_change
-                        .map(|config| log_fold_change(group, reference, config, log_factor))
-                        .transpose()?,
-                });
-            }
-            visit(gene, &results)?;
+        Ok(EffectWorkspace {
+            analysis: self,
+            workspace: Workspace::new(self.groups.groups().len(), &comparisons),
+            results: Vec::with_capacity(comparisons.len()),
+            comparisons,
+            fold_change,
+            log_factor,
+            back_transform,
+        })
+    }
+}
+
+pub(crate) struct EffectWorkspace<'a, 'data> {
+    analysis: &'a DifferentialExpression<'data>,
+    comparisons: Vec<Comparison>,
+    workspace: Workspace,
+    results: Vec<GeneEffect>,
+    fold_change: Option<EffectConfig>,
+    log_factor: Option<f64>,
+    back_transform: Option<f64>,
+}
+
+impl EffectWorkspace<'_, '_> {
+    pub(crate) fn gene(&mut self, gene: usize) -> Result<&[GeneEffect]> {
+        self.workspace
+            .populate(self.analysis, gene, self.back_transform);
+        self.results.clear();
+        for &comparison in &self.comparisons {
+            let group = self.workspace.groups[comparison.group];
+            let reference = match comparison.reference {
+                Some(id) => self.workspace.groups[id],
+                None => {
+                    let mut prefix = self.workspace.prefix[comparison.group];
+                    prefix.merge(self.workspace.suffix[comparison.group]);
+                    prefix
+                }
+            };
+            self.results.push(GeneEffect {
+                comparison,
+                group: group.statistics(),
+                reference: reference.statistics(),
+                mean_difference: group.mean() - reference.mean(),
+                log2_fold_change: self
+                    .fold_change
+                    .map(|config| log_fold_change(group, reference, config, self.log_factor))
+                    .transpose()?,
+            });
         }
-        Ok(())
+        Ok(&self.results)
     }
 }
 
