@@ -15,7 +15,7 @@ use crate::qc::{
     compute_gene_qc_for_cells,
 };
 use crate::simd;
-use crate::types::Dataset;
+use crate::types::{Dataset, RawCounts};
 
 pub use crate::input::{
     DatasetAndSummary, MatrixMarketSummary, Summary, SummaryFiles, load_10x_dir,
@@ -31,6 +31,15 @@ pub struct QcResult {
     pub hvg: Option<HVGResult>,
     pub pca: Option<PCAResult>,
     pub summary: QcSummary,
+}
+
+impl QcResult {
+    /// Borrow the filtered raw counts when the pipeline retained them.
+    pub fn raw_counts(&self) -> Option<RawCounts<'_>> {
+        self.dataset
+            .raw_counts()
+            .or_else(|| self.counts.as_deref().map(RawCounts::Real))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -220,6 +229,11 @@ pub fn log_step(label: &str, start: Instant, extra: &str) {
 /// Run the validated plan on a dataset supplied by any input adapter.
 pub fn run(dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
     plan.validate()?;
+    if !dataset.expression().scale.is_raw() {
+        return Err(Error::invalid(
+            "count-based QC requires raw count expression",
+        ));
+    }
     #[cfg(feature = "threads")]
     if let Some(threads) = plan.threads {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -426,8 +440,14 @@ pub fn run_normalization(
     cfg: NormalizeConfig,
     threads_enabled: bool,
 ) -> Result<Option<NormalizationSummary>> {
+    if !dataset.expression().scale.is_raw() {
+        return Err(Error::invalid(
+            "normalization requires raw count expression",
+        ));
+    }
     let (matrix, counts) = dataset.normalization_input();
     log_normalize_with_counts(matrix, counts, cfg.scale_factor, threads_enabled)?;
+    dataset.mark_log_normalized(cfg.scale_factor);
     Ok(Some(NormalizationSummary {
         method: "log1p".to_string(),
         scale_factor: cfg.scale_factor,

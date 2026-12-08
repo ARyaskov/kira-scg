@@ -181,7 +181,7 @@ fn normalization_retains_counts_only_when_requested() {
     use kira_scg::filter::FilterConfig;
     use kira_scg::normalize::NormalizeConfig;
     use kira_scg::pipeline::{PipelinePlan, run};
-    use kira_scg::types::Dataset;
+    use kira_scg::types::{CountProvenance, Dataset, ExpressionScale, RawCounts};
 
     let load = |integer: bool| {
         let dataset = kira_scg::input::load(&fixture()).unwrap().dataset;
@@ -218,11 +218,32 @@ fn normalization_retains_counts_only_when_requested() {
         let summary_only = run(load(integer), &plan).unwrap();
         assert!(summary_only.counts.is_none());
         assert!(summary_only.dataset.integer_counts().is_none());
+        assert!(summary_only.raw_counts().is_none());
+        assert_eq!(
+            summary_only.dataset.expression().count_provenance,
+            if integer {
+                CountProvenance::IntegerEncoded
+            } else {
+                CountProvenance::RealValued
+            }
+        );
+        assert_eq!(
+            summary_only.dataset.expression().scale,
+            ExpressionScale::Log1pNormalized {
+                scale_factor: Some(10_000.0),
+                log_base: std::f64::consts::E,
+            }
+        );
 
         plan.retain_counts = true;
         let retained = run(load(integer), &plan).unwrap();
         assert_eq!(retained.dataset.integer_counts().is_some(), integer);
         assert_eq!(retained.counts.is_some(), !integer);
+        assert!(if integer {
+            matches!(retained.raw_counts(), Some(RawCounts::Integer(_)))
+        } else {
+            matches!(retained.raw_counts(), Some(RawCounts::Real(_)))
+        });
         assert_eq!(
             summary_only.dataset.matrix().values,
             retained.dataset.matrix().values

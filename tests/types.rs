@@ -67,3 +67,65 @@ fn canonical_counts_and_filtered_metadata_remain_aligned() {
     assert_eq!(&*subset.cells()[1].id, "z");
     assert!(filter_dataset(subset, &[true], &[true, true]).is_err());
 }
+
+#[test]
+fn expression_declarations_prevent_inferred_integer_counts_and_double_normalization() {
+    use kira_scg::filter::filter_dataset;
+    use kira_scg::normalize::NormalizeConfig;
+    use kira_scg::pipeline::run_normalization;
+    use kira_scg::types::{Cell, CscInput, Dataset, ExpressionScale, Gene, RawCounts};
+
+    let exact_count = (1u64 << 24) + 1;
+    let genes = vec![Gene {
+        id: "g".into(),
+        name: "g".into(),
+        kind: None,
+        is_mito: false,
+    }];
+    let cells = vec![Cell { id: "a".into() }, Cell { id: "b".into() }];
+    let input = CscInput {
+        n_genes: 1,
+        n_cells: 2,
+        col_ptr: vec![0, 1, 2],
+        row_idx: vec![0, 0],
+        values: vec![2, exact_count],
+    };
+    let dataset = Dataset::new_integer(input, genes.clone(), cells.clone()).unwrap();
+    let mut dataset = filter_dataset(dataset, &[true], &[false, true]).unwrap();
+    assert!(
+        matches!(dataset.raw_counts(), Some(RawCounts::Integer([count])) if *count == exact_count)
+    );
+    assert_ne!(dataset.matrix().values[0] as u64, exact_count);
+    let config = NormalizeConfig {
+        scale_factor: 100.0,
+    };
+    run_normalization(&mut dataset, config, false).unwrap();
+    assert_eq!(dataset.matrix().values[0], 100f32.ln_1p());
+    assert!(run_normalization(&mut dataset, config, false).is_err());
+
+    let matrix = dataset.matrix().clone();
+    for scale in [
+        ExpressionScale::RawIntegerCounts,
+        ExpressionScale::Log1pNormalized {
+            scale_factor: None,
+            log_base: 1.0,
+        },
+        ExpressionScale::LibrarySizeNormalized {
+            scale_factor: Some(f64::NAN),
+        },
+    ] {
+        assert!(
+            Dataset::new_expression(matrix.clone(), genes.clone(), vec![cells[1].clone()], scale)
+                .is_err()
+        );
+    }
+    let mut unknown = Dataset::new_expression(
+        matrix,
+        genes,
+        vec![cells[1].clone()],
+        ExpressionScale::Unknown,
+    )
+    .unwrap();
+    assert!(unknown.raw_counts().is_none());
+    assert!(run_normalization(&mut unknown, config, false).is_err());
+}

@@ -330,10 +330,15 @@ fn finish(
         return Err(Error::invalid("barcodes must be non-empty and unique"));
     }
 
-    let dataset = match matrix {
+    let mut dataset = match matrix {
         InputMatrix::Integer(matrix) => Dataset::new_integer(matrix, genes, cells)?,
         InputMatrix::Real(matrix) => Dataset::new(matrix.into(), genes, cells)?,
     };
+    dataset.set_source_matrix(if matrix_market.is_some() {
+        "matrix.mtx"
+    } else {
+        "/matrix"
+    });
     let non_rna_features = dataset.genes().iter().filter(|gene| !gene.is_rna()).count();
     let summary = Summary {
         input_dir: path.to_string_lossy().into_owned(),

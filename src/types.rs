@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use kira_scio::SoaCscMatrix;
+use serde::Serialize;
 
 use crate::{Error, Result};
 
@@ -29,16 +30,111 @@ pub struct Cell {
     pub id: Arc<str>,
 }
 
+/// Interpretation of the active expression matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExpressionScale {
+    RawIntegerCounts,
+    RawRealCounts,
+    LibrarySizeNormalized {
+        scale_factor: Option<f64>,
+    },
+    Log1pNormalized {
+        scale_factor: Option<f64>,
+        log_base: f64,
+    },
+    OtherTransformed,
+    Unknown,
+}
+
+impl ExpressionScale {
+    /// Whether the active matrix can be used for count-based QC and normalization.
+    pub fn is_raw(self) -> bool {
+        matches!(self, Self::RawIntegerCounts | Self::RawRealCounts)
+    }
+
+    /// Whether the active matrix has a documented linear or log1p scale for fold changes.
+    pub fn supports_fold_change(self) -> bool {
+        !matches!(self, Self::Unknown | Self::OtherTransformed)
+    }
+
+    /// Whether the active matrix has a declared interpretation for marker discovery.
+    pub fn supports_markers(self) -> bool {
+        self != Self::Unknown
+    }
+
+    fn validate(self) -> Result<()> {
+        let factor = match self {
+            Self::LibrarySizeNormalized { scale_factor } => scale_factor,
+            Self::Log1pNormalized {
+                scale_factor,
+                log_base,
+            } => {
+                if !log_base.is_finite() || log_base <= 1.0 {
+                    return Err(Error::invalid("logarithm base must be finite and > 1"));
+                }
+                scale_factor
+            }
+            _ => None,
+        };
+        if factor.is_some_and(|factor| !factor.is_finite() || factor <= 0.0) {
+            return Err(Error::invalid("scale factor must be finite and > 0"));
+        }
+        Ok(())
+    }
+}
+
+/// Encoding of the raw count source, independent of whether values were retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountProvenance {
+    IntegerEncoded,
+    RealValued,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ExpressionProvenance {
+    pub scale: ExpressionScale,
+    pub source_matrix: Option<String>,
+    pub count_provenance: CountProvenance,
+}
+
+/// Raw values aligned to the active matrix's CSC positions.
+#[derive(Clone, Copy, Debug)]
+pub enum RawCounts<'a> {
+    Integer(&'a [u64]),
+    Real(&'a [f32]),
+}
+
 #[derive(Debug)]
 pub struct Dataset {
     matrix: SoaCscMatrix,
     integer_counts: Option<Vec<u64>>,
+    expression: ExpressionProvenance,
     genes: Vec<Gene>,
     cells: Vec<Cell>,
 }
 
 impl Dataset {
+    /// Build a dataset whose floating-point matrix is declared as raw real counts.
     pub fn new(matrix: SoaCscMatrix, genes: Vec<Gene>, cells: Vec<Cell>) -> Result<Self> {
+        Self::new_expression(matrix, genes, cells, ExpressionScale::RawRealCounts)
+    }
+
+    /// Build a dataset with an explicit interpretation of its floating-point expression.
+    pub fn new_expression(
+        matrix: SoaCscMatrix,
+        genes: Vec<Gene>,
+        cells: Vec<Cell>,
+        scale: ExpressionScale,
+    ) -> Result<Self> {
+        scale.validate()?;
+        if scale == ExpressionScale::RawIntegerCounts {
+            return Err(Error::invalid(
+                "raw integer counts require an exact integer buffer",
+            ));
+        }
         if genes.len() != matrix.n_genes || cells.len() != matrix.n_cells {
             return Err(Error::invalid("CSC dimensions and metadata lengths differ"));
         }
@@ -48,7 +144,9 @@ impl Dataset {
             .iter()
             .any(|&value| !value.is_finite() || value < 0.0)
         {
-            return Err(Error::invalid("CSC counts must be finite and non-negative"));
+            return Err(Error::invalid(
+                "CSC expression must be finite and non-negative",
+            ));
         }
         canonicalize_counts(
             matrix.n_cells,
@@ -65,10 +163,25 @@ impl Dataset {
                 Ok(value)
             },
         )?;
-        Ok(Self::from_filtered(matrix, genes, cells, None))
+        Ok(Self::from_filtered(DatasetParts {
+            matrix,
+            genes,
+            cells,
+            integer_counts: None,
+            expression: ExpressionProvenance {
+                scale,
+                source_matrix: None,
+                count_provenance: if scale.is_raw() {
+                    CountProvenance::RealValued
+                } else {
+                    CountProvenance::Unavailable
+                },
+            },
+        }))
     }
 
-    pub(crate) fn new_integer(
+    /// Build a dataset from exact source counts, canonicalizing and summing in u64.
+    pub fn new_integer(
         mut input: CscInput<u64>,
         genes: Vec<Gene>,
         cells: Vec<Cell>,
@@ -97,17 +210,48 @@ impl Dataset {
             row_idx: input.row_idx,
             values,
         };
-        Ok(Self::from_filtered(
+        Ok(Self::from_filtered(DatasetParts {
             matrix,
             genes,
             cells,
-            Some(input.values),
-        ))
+            integer_counts: Some(input.values),
+            expression: ExpressionProvenance {
+                scale: ExpressionScale::RawIntegerCounts,
+                source_matrix: None,
+                count_provenance: CountProvenance::IntegerEncoded,
+            },
+        }))
     }
 
     /// Exact source counts aligned to the matrix indices, when loaded from integer input.
     pub fn integer_counts(&self) -> Option<&[u64]> {
         self.integer_counts.as_deref()
+    }
+
+    pub fn expression(&self) -> &ExpressionProvenance {
+        &self.expression
+    }
+
+    pub(crate) fn set_source_matrix(&mut self, name: impl Into<String>) {
+        self.expression.source_matrix = Some(name.into());
+    }
+
+    pub(crate) fn mark_log_normalized(&mut self, scale_factor: f32) {
+        self.expression.scale = ExpressionScale::Log1pNormalized {
+            scale_factor: Some(f64::from(scale_factor)),
+            log_base: std::f64::consts::E,
+        };
+    }
+
+    /// Return retained counts without deriving integers from rounded expression values.
+    pub fn raw_counts(&self) -> Option<RawCounts<'_>> {
+        if let Some(counts) = self.integer_counts() {
+            Some(RawCounts::Integer(counts))
+        } else if self.expression.scale == ExpressionScale::RawRealCounts {
+            Some(RawCounts::Real(&self.matrix.values))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn discard_integer_counts(&mut self) {
@@ -140,20 +284,17 @@ impl Dataset {
             genes: self.genes,
             cells: self.cells,
             integer_counts: self.integer_counts,
+            expression: self.expression,
         }
     }
 
-    pub(crate) fn from_filtered(
-        matrix: SoaCscMatrix,
-        genes: Vec<Gene>,
-        cells: Vec<Cell>,
-        integer_counts: Option<Vec<u64>>,
-    ) -> Self {
+    pub(crate) fn from_filtered(parts: DatasetParts) -> Self {
         Self {
-            matrix,
-            genes,
-            cells,
-            integer_counts,
+            matrix: parts.matrix,
+            genes: parts.genes,
+            cells: parts.cells,
+            integer_counts: parts.integer_counts,
+            expression: parts.expression,
         }
     }
 
@@ -178,9 +319,11 @@ pub(crate) struct DatasetParts {
     pub genes: Vec<Gene>,
     pub cells: Vec<Cell>,
     pub integer_counts: Option<Vec<u64>>,
+    pub expression: ExpressionProvenance,
 }
 
-pub(crate) struct CscInput<T> {
+/// Gene-by-cell CSC input buffers, validated when constructing a dataset.
+pub struct CscInput<T> {
     pub n_cells: usize,
     pub n_genes: usize,
     pub col_ptr: Vec<usize>,
