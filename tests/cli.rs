@@ -495,3 +495,120 @@ fn markers_adjust_before_selection_and_validate_all_output_paths() {
     assert!(!blocked.join("markers.tsv").exists());
     assert!(!blocked.join("summary.json").exists());
 }
+
+#[test]
+fn pseudobulk_preserves_exact_counts_and_protects_replicates() {
+    let scratch = scratch();
+    let input = scratch.join("mex");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("genes.tsv"), "g1\tGene 1\ng2\tGene 2\n").unwrap();
+    fs::write(input.join("barcodes.tsv"), "c1\nc2\nc3\nc4\n").unwrap();
+    let exact = (1u64 << 54) + 1;
+    let matrix = input.join("matrix.mtx");
+    let write_matrix = |value| {
+        fs::write(
+            &matrix,
+            format!("%%MatrixMarket matrix coordinate integer general\n2 4 5\n1 1 {value}\n1 2 3\n2 2 4\n1 3 5\n2 4 7\n"),
+        ).unwrap();
+    };
+    write_matrix(exact);
+    let metadata = scratch.join("metadata.tsv");
+    fs::write(
+        &metadata,
+        "barcode\tcell_type\tsample_id\tdonor_id\tcondition\nc4\tB\ts3\td2\ty\nc2\tA\ts1\td1\tx\nc1\tA\ts1\td1\tx\nc3\tA\ts2\td1\tx\n",
+    ).unwrap();
+    let run = |grouping, out: &Path, more: &[&str]| {
+        cli()
+            .args([
+                "pseudobulk",
+                "--group-by",
+                grouping,
+                "--format",
+                "both",
+                "--input",
+            ])
+            .arg(&input)
+            .arg("--metadata")
+            .arg(&metadata)
+            .arg("--out")
+            .arg(out)
+            .args(more)
+            .output()
+            .unwrap()
+    };
+    let out = scratch.join("selected");
+    let process = run("cell_type,sample_id", &out, &["--min-cells", "2"]);
+    assert!(process.status.success(), "{process:?}");
+    let official = fs::read_to_string(out.join("counts.mtx")).unwrap();
+    assert_eq!(
+        official,
+        format!(
+            "%%MatrixMarket matrix coordinate integer general\n2 1 2\n1 1 {}\n2 1 4\n",
+            exact + 3
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("counts.tsv")).unwrap(),
+        format!("gene_id\tpseudobulk_1\ng1\t{}\ng2\t4\n", exact + 3)
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["samples"][0]["library_size"], exact + 7);
+    assert_eq!(summary["excluded_small_groups"], 2);
+    let failed = run("cell_type", &scratch.join("failed"), &[]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("multiple biological samples"));
+
+    let mixed = scratch.join("mixed");
+    let process = run("cell_type", &mixed, &["--allow-mixed-samples"]);
+    assert!(process.status.success(), "{process:?}");
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(mixed.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(
+        summary["samples"][0]["sample_ids"],
+        serde_json::json!(["s1", "s2"])
+    );
+
+    #[cfg(feature = "hdf5-io")]
+    {
+        let h5ad = scratch.join("h5ad");
+        let process = run(
+            "cell_type,sample_id",
+            &h5ad,
+            &["--export-h5ad", "--min-cells", "2"],
+        );
+        assert!(process.status.success(), "{process:?}");
+        let roundtrip = kira_scg::input::load(&h5ad.join("pseudobulk.h5ad")).unwrap();
+        assert_eq!(
+            roundtrip.dataset.integer_counts(),
+            Some([exact + 3, 4].as_slice())
+        );
+    }
+
+    let changed = fs::read_to_string(&metadata)
+        .unwrap()
+        .replace("s2\td1\tx", "s2\td1\ty");
+    fs::write(&metadata, changed).unwrap();
+    let failed = run(
+        "cell_type",
+        &scratch.join("condition"),
+        &["--allow-mixed-samples"],
+    );
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("inconsistent condition"));
+
+    write_matrix(u64::MAX);
+    let failed = run("cell_type,sample_id", &scratch.join("overflow"), &[]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("gene count overflow"));
+    assert!(!scratch.join("overflow").exists());
+
+    write_matrix(u64::MAX - 3);
+    let failed = run(
+        "cell_type,sample_id",
+        &scratch.join("library-overflow"),
+        &[],
+    );
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("library size overflow"));
+}

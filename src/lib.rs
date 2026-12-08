@@ -11,6 +11,7 @@ pub mod normalize;
 pub mod output;
 pub mod pca;
 pub mod pipeline;
+pub mod pseudobulk;
 pub mod qc;
 pub mod simd;
 pub mod stats;

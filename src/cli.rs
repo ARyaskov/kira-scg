@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 
 use crate::de::Alternative;
 use crate::filter::FilterOrder;
@@ -31,6 +32,8 @@ pub enum Command {
     },
     /// Discover exploratory cell-level markers.
     Markers(MarkersArgs),
+    /// Aggregate exact raw counts by biological sample and other cell metadata.
+    Pseudobulk(PseudobulkArgs),
     Qc {
         #[arg(long)]
         input: PathBuf,
@@ -82,6 +85,49 @@ pub enum Command {
         #[arg(long)]
         threads: Option<usize>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct PseudobulkArgs {
+    #[arg(long)]
+    pub input: PathBuf,
+    #[command(flatten)]
+    pub expression: ExpressionArgs,
+    #[command(flatten)]
+    pub grouping: GroupingArgs,
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long, default_value_t = 1)]
+    pub min_cells: usize,
+    #[arg(long, default_value = "sample_id")]
+    pub sample_column: String,
+    #[arg(long)]
+    pub donor_column: Option<String>,
+    #[arg(long)]
+    pub condition_column: Option<String>,
+    /// Explicitly allow groups containing more than one biological sample.
+    #[arg(long)]
+    pub allow_mixed_samples: bool,
+    #[arg(long, value_enum, default_value = "sum")]
+    pub aggregation: Aggregation,
+    #[arg(long, value_enum, default_value = "matrix-market")]
+    pub format: CountFormat,
+    /// Also write pseudobulk.h5ad.
+    #[arg(long)]
+    pub export_h5ad: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Aggregation {
+    Sum,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CountFormat {
+    MatrixMarket,
+    Tsv,
+    Both,
 }
 
 #[derive(Debug, Args)]

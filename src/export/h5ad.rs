@@ -9,8 +9,9 @@ use crate::metadata::Column;
 use crate::output::write_atomic;
 use crate::pca::PCAResult;
 use crate::pipeline::{QcResult, QcSummary};
+use crate::pseudobulk::Pseudobulk;
 use crate::qc::{CellQC, GeneQC};
-use crate::types::Dataset;
+use crate::types::{Dataset, ExpressionScale, Gene};
 
 const OBS_QC_COLUMNS: &[&str] = &[
     "n_counts",
@@ -27,7 +28,7 @@ pub fn export_h5ad(path: &Path, result: &QcResult) -> Result<()> {
     let dataset = &result.dataset;
     write_atomic(path, |temporary| {
         let file = hdf5::File::create(temporary).map_err(|error| Error::hdf5("open", error))?;
-        write_root_attrs(&file, dataset)?;
+        write_root_attrs(&file, dataset.n_cells(), dataset.n_genes())?;
         write_matrices(&file, result)?;
         write_obs(&file, dataset, &result.cell_qc)?;
         write_var(&file, dataset, &result.gene_qc, result.hvg.as_ref())?;
@@ -37,6 +38,146 @@ pub fn export_h5ad(path: &Path, result: &QcResult) -> Result<()> {
         }
         file.close().map_err(|error| Error::hdf5("close", error))
     })
+}
+
+/// Write a sample-by-gene H5AD matrix of exact integer pseudobulk counts.
+pub fn export_pseudobulk_h5ad(path: &Path, genes: &[Gene], result: &Pseudobulk) -> Result<()> {
+    if genes.len() != result.n_genes
+        || result.samples.iter().any(|sample| {
+            !sample.counts.is_sorted_by(|a, b| a.0 < b.0)
+                || sample
+                    .counts
+                    .iter()
+                    .any(|&(gene, count)| gene >= genes.len() || count == 0)
+        })
+    {
+        return Err(Error::invalid("invalid pseudobulk count matrix"));
+    }
+    let shape = [
+        i64::try_from(result.samples.len())
+            .map_err(|_| Error::invalid("H5AD sample axis exceeds i64"))?,
+        i64::try_from(genes.len()).map_err(|_| Error::invalid("H5AD gene axis exceeds i64"))?,
+    ];
+    let mut pointers = vec![0];
+    let mut indices = Vec::with_capacity(result.nnz());
+    let mut counts = Vec::with_capacity(result.nnz());
+    for sample in &result.samples {
+        for &(gene, count) in &sample.counts {
+            indices.push(
+                i32::try_from(gene).map_err(|_| Error::invalid("H5AD gene index exceeds i32"))?,
+            );
+            counts.push(count);
+        }
+        pointers.push(
+            i64::try_from(counts.len())
+                .map_err(|_| Error::invalid("H5AD sparse pointer exceeds i64"))?,
+        );
+    }
+    write_atomic(path, |temporary| {
+        let file =
+            hdf5::File::create(temporary).map_err(|error| Error::hdf5("pseudobulk/open", error))?;
+        write_root_attrs(&file, result.samples.len(), genes.len())?;
+        let x = file
+            .create_group("X")
+            .map_err(|error| Error::hdf5("pseudobulk/X", error))?;
+        write_csr(&x, shape, &indices, &pointers, &counts)?;
+        let obs = file
+            .create_group("obs")
+            .map_err(|error| Error::hdf5("pseudobulk/obs", error))?;
+        write_group_attr_string(&obs, "_index", "_index")?;
+        set_encoding(&obs, "dataframe", "0.2.0")?;
+        let ids = checked_strings(result.samples.iter().map(|sample| sample.id.as_str()))?;
+        write_string_vec(&obs, "_index", &ids)?;
+        let library_sizes: Vec<_> = result
+            .samples
+            .iter()
+            .map(|sample| sample.library_size)
+            .collect();
+        let cell_counts: Vec<_> = result
+            .samples
+            .iter()
+            .map(|sample| sample.n_cells as u64)
+            .collect();
+        write_dataset(&obs, "library_size", &library_sizes)?;
+        write_dataset(&obs, "n_cells", &cell_counts)?;
+        for (name, values) in [
+            (
+                "group_labels",
+                result
+                    .samples
+                    .iter()
+                    .map(|sample| {
+                        serde_json::to_string(&sample.labels).expect("strings serialize as JSON")
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "sample_ids",
+                result
+                    .samples
+                    .iter()
+                    .map(|sample| {
+                        serde_json::to_string(&sample.sample_ids)
+                            .expect("strings serialize as JSON")
+                    })
+                    .collect(),
+            ),
+            (
+                "donor",
+                result
+                    .samples
+                    .iter()
+                    .map(|sample| sample.donor.clone().unwrap_or_default())
+                    .collect(),
+            ),
+            (
+                "condition",
+                result
+                    .samples
+                    .iter()
+                    .map(|sample| sample.condition.clone().unwrap_or_default())
+                    .collect(),
+            ),
+        ] {
+            let strings = checked_strings(values.iter().map(String::as_str))?;
+            write_string_vec(&obs, name, &strings)?;
+        }
+        let columns = checked_strings([
+            "library_size",
+            "n_cells",
+            "group_labels",
+            "sample_ids",
+            "donor",
+            "condition",
+        ])?;
+        write_group_attr_strings(&obs, "column-order", &columns)?;
+
+        let var = file
+            .create_group("var")
+            .map_err(|error| Error::hdf5("pseudobulk/var", error))?;
+        write_group_attr_string(&var, "_index", "_index")?;
+        set_encoding(&var, "dataframe", "0.2.0")?;
+        let columns = checked_strings(["gene_name", "feature_type", "mt"])?;
+        write_group_attr_strings(&var, "column-order", &columns)?;
+        write_gene_columns(&var, genes)?;
+        let uns = file
+            .create_group("uns")
+            .map_err(|error| Error::hdf5("pseudobulk/uns", error))?;
+        set_encoding(&uns, "dict", "0.1.0")?;
+        let kira = uns
+            .create_group("kira_scg")
+            .map_err(|error| Error::hdf5("pseudobulk/provenance", error))?;
+        set_encoding(&kira, "dict", "0.1.0")?;
+        write_expression_scale(&kira, ExpressionScale::RawIntegerCounts)?;
+        file.close()
+            .map_err(|error| Error::hdf5("pseudobulk/close", error))
+    })
+}
+
+fn write_expression_scale(group: &hdf5::Group, scale: ExpressionScale) -> Result<()> {
+    let scale = serde_json::to_string(&scale)
+        .map_err(|error| Error::invalid(format!("cannot serialize expression scale: {error}")))?;
+    write_string_dataset_scalar(group, "expression_scale", &scale)
 }
 
 fn validate_result(result: &QcResult) -> Result<()> {
@@ -135,9 +276,9 @@ fn check_lengths(
     Ok(())
 }
 
-fn write_root_attrs(file: &hdf5::File, dataset: &Dataset) -> Result<()> {
-    let n_obs = dataset.cells().len() as i64;
-    let n_vars = dataset.genes().len() as i64;
+fn write_root_attrs(file: &hdf5::File, cells: usize, genes: usize) -> Result<()> {
+    let n_obs = i64::try_from(cells).map_err(|_| Error::invalid("H5AD cell axis exceeds i64"))?;
+    let n_vars = i64::try_from(genes).map_err(|_| Error::invalid("H5AD gene axis exceeds i64"))?;
     write_attr_string(file, "encoding-type", "anndata")?;
     write_attr_string(file, "encoding-version", "0.1.0")?;
     write_attr_scalar(file, "n_obs", n_obs)?;
@@ -270,14 +411,7 @@ fn write_var(
         .map_err(|e| Error::hdf5("var/group", e))?;
     write_group_attr_string(&var, "_index", "_index")?;
     let genes = dataset.genes();
-    let ids = checked_strings(genes.iter().map(|gene| gene.id.as_ref()))?;
-    let names = checked_strings(genes.iter().map(|gene| gene.name.as_ref()))?;
-    write_string_vec(&var, "_index", &ids)?;
-    write_string_vec(&var, "gene_name", &names)?;
-    let kinds = checked_strings(genes.iter().map(|gene| gene.feature_type()))?;
-    write_string_vec(&var, "feature_type", &kinds)?;
-    let mito: Vec<_> = genes.iter().map(|gene| gene.is_mito).collect();
-    write_dataset(&var, "mt", &mito)?;
+    write_gene_columns(&var, genes)?;
     write_dataset(&var, "n_cells_by_counts", &gene_qc.n_cells)?;
     let mut columns = vec!["gene_name", "feature_type", "mt", "n_cells_by_counts"];
     if let Some(hvg) = hvg {
@@ -301,6 +435,17 @@ fn write_var(
     let var_columns = checked_strings(columns)?;
     write_group_attr_strings(&var, "column-order", &var_columns)?;
     set_encoding(&var, "dataframe", "0.2.0")
+}
+
+fn write_gene_columns(var: &hdf5::Group, genes: &[Gene]) -> Result<()> {
+    let ids = checked_strings(genes.iter().map(|gene| gene.id.as_ref()))?;
+    let names = checked_strings(genes.iter().map(|gene| gene.name.as_ref()))?;
+    let kinds = checked_strings(genes.iter().map(|gene| gene.feature_type()))?;
+    write_string_vec(var, "_index", &ids)?;
+    write_string_vec(var, "gene_name", &names)?;
+    write_string_vec(var, "feature_type", &kinds)?;
+    let mito: Vec<_> = genes.iter().map(|gene| gene.is_mito).collect();
+    write_dataset(var, "mt", &mito)
 }
 
 fn write_pca(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<()> {
@@ -366,9 +511,7 @@ fn write_uns(file: &hdf5::File, summary: &QcSummary, dataset: &Dataset) -> Resul
         .map_err(|e| Error::hdf5("uns/kira_scg", e))?;
     set_encoding(&ks, "dict", "0.1.0")?;
 
-    let scale = serde_json::to_string(&dataset.expression().scale)
-        .map_err(|error| Error::invalid(format!("cannot serialize expression scale: {error}")))?;
-    write_string_dataset_scalar(&ks, "expression_scale", &scale)?;
+    write_expression_scale(&ks, dataset.expression().scale)?;
     write_string_dataset_scalar(&ks, "tool_version", summary.tool_version)?;
     write_dataset_scalar(&ks, "threads", summary.threads as u64)?;
     let qc = ks

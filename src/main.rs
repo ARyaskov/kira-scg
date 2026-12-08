@@ -19,12 +19,15 @@ use kira_scg::pipeline::{
 
 #[path = "commands/markers.rs"]
 mod markers_command;
+#[path = "commands/pseudobulk.rs"]
+mod pseudobulk_command;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
         Command::Markers(args) => markers_command::run(args)?,
+        Command::Pseudobulk(args) => pseudobulk_command::run(args)?,
         Command::Load {
             input,
             expression,

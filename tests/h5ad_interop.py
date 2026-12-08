@@ -10,7 +10,7 @@ import h5py
 import anndata
 import numpy as np
 import pandas as pd
-from scipy import sparse
+from scipy import io, sparse
 
 
 def main(binary):
@@ -166,6 +166,7 @@ def test_independent_input(binary):
             {
                 "cluster": pd.Categorical(["B", None, "A"], categories=["B", "A"], ordered=True),
                 "score": [1.5, np.nan, 2.5],
+                "sample_id": pd.Categorical(["s1", "s1", "s2"]),
             },
             index=["c1", "c2", "c3"],
         )
@@ -224,6 +225,20 @@ def test_independent_input(binary):
         assert reloaded.obs["cluster"].cat.ordered
         np.testing.assert_equal(reloaded.obs["score"].to_numpy(), [1.5, np.nan, 2.5])
         assert reloaded.var["gene_name"].tolist() == ["Gene 1", "Gene 2"]
+
+        bulk = out / "pseudobulk"
+        subprocess.run(
+            [
+                binary, "pseudobulk", "--input", fixture, "--layer", "counts",
+                "--group-by", "sample_id", "--format", "both", "--export-h5ad", "--out", bulk,
+            ],
+            check=True,
+        )
+        expected = np.stack([counts[:2].sum(0), counts[2]]).astype(np.uint64)
+        np.testing.assert_array_equal(io.mmread(bulk / "counts.mtx").toarray(), expected.T)
+        data = anndata.read_h5ad(bulk / "pseudobulk.h5ad")
+        np.testing.assert_array_equal(data.X.toarray(), expected)
+        np.testing.assert_array_equal(data.obs["library_size"], expected.sum(axis=1))
 
         with h5py.File(fixture, "r+") as file:
             file["X/indices"][0] = 3

@@ -80,8 +80,13 @@ pub fn prepare_output_files<const N: usize>(
     names: [&str; N],
     inputs: &[&Path],
 ) -> Result<[PathBuf; N]> {
-    fs::create_dir_all(directory).map_err(|error| Error::io(directory, error))?;
     let outputs = names.map(|name| directory.join(name));
+    prepare_output_paths(directory, &outputs, inputs)?;
+    Ok(outputs)
+}
+
+pub fn prepare_output_paths(directory: &Path, outputs: &[PathBuf], inputs: &[&Path]) -> Result<()> {
+    fs::create_dir_all(directory).map_err(|error| Error::io(directory, error))?;
     for (index, path) in outputs.iter().enumerate() {
         for input in inputs {
             check_input_output(input, path)?;
@@ -101,7 +106,7 @@ pub fn prepare_output_files<const N: usize>(
             Err(error) => return Err(Error::io(path, error)),
         }
     }
-    Ok(outputs)
+    Ok(())
 }
 
 pub fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
