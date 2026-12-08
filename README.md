@@ -1,30 +1,37 @@
 # kira-scg
 
-kira-scg is a Rust CLI for preprocessing single-cell RNA-seq count matrices.
+kira-scg is a Rust CLI and library for sparse single-cell RNA-seq preprocessing, marker discovery, and pseudobulk aggregation.
 
-It currently covers:
-- loading 10x MEX bundles and Cell Ranger feature-barcode HDF5 files
+The CLI supports
+
+- loading 10x MEX bundles, Cell Ranger HDF5, and AnnData H5AD matrices and layers
 - QC metrics for cells and genes
 - cell/gene filtering
 - optional normalization (`log1p` after library-size scaling)
 - optional HVG selection (`legacy-dispersion`, `scanpy-seurat`, or `kira`)
 - optional PCA
 - optional AnnData `.h5ad` export
+- barcode-aligned categorical and numeric metadata
+- Welch testing, Wilcoxon rank-sum, AUROC, fold changes, and p-value correction
+- exact count pseudobulk with biological-sample validation
 
 ## Requirements
 - Rust toolchain with `rustc >= 1.100`
 - C compiler and CMake for the bundled HDF5 build with the default features. PCA uses pure-Rust faer.
-- Use `cargo build --release --no-default-features` for a sequential CLI with MEX input and JSON output. `threads` enables Rayon, and `hdf5-io` enables Cell Ranger HDF5 input and H5AD output. Each feature can be enabled separately.
+- Use `cargo build --release --no-default-features` for sequential MEX input, QC, and statistical commands. `threads` enables Rayon, and `hdf5-io` enables Cell Ranger HDF5 and AnnData H5AD input and H5AD export. Each feature can be enabled separately.
 
 ## Input
-`--input` accepts a 10x MEX directory or a Cell Ranger `filtered_feature_bc_matrix.h5` file. MEX discovery supports plain, gzipped, and prefixed files.
+`--input` accepts a 10x MEX directory, a Cell Ranger `filtered_feature_bc_matrix.h5` file, or an AnnData `.h5ad` file. MEX discovery supports plain, gzipped, and prefixed files.
 
-Required dataset members:
+A 10x MEX directory contains
+
 - `matrix.mtx` or `matrix.mtx.gz`
 - `features.tsv` or `features.tsv.gz` (fallback: `genes.tsv` / `genes.tsv.gz`)
 - `barcodes.tsv` or `barcodes.tsv.gz`
 
 `load` reports all modalities. `qc` processes `Gene Expression` only, records the number of excluded features, and exports the original feature IDs and symbols. Legacy two-column `genes.tsv` rows are treated as `Gene Expression`.
+
+See [AnnData compatibility](docs/ANNDATA_COMPATIBILITY.md) for layer selection and [expression scales](docs/EXPRESSION_SCALES.md) for count provenance.
 
 ## Commands
 ### `load`
@@ -35,7 +42,8 @@ kira-scg load --input /path/to/10x_dir --out stage1.json
 ```
 
 Options:
-- `--threads <N>`: set Rayon global thread pool size (feature `threads`)
+- `--layer <LAYER>` selects `X`, `counts`, `layers/<name>`, or `raw` for H5AD.
+- `--threads <N>` validates the thread setting for compatibility with the rest of the CLI.
 
 ### `qc`
 Runs QC/filtering pipeline and writes summary JSON.
@@ -69,12 +77,38 @@ Notes:
 - PCA requires HVG and at least two retained cells. It centers expression implicitly and exports scores, gene loadings, and explained variance in Scanpy-compatible fields.
 - `--threads <N>` is supported here too.
 
+### `markers`
+
+```bash
+kira-scg markers --input cells.h5ad --layer X --expression-scale log1p \
+  --group-by cell_type --method wilcoxon --top 100 --out markers/
+```
+
+The command writes a ranked TSV, a summary, and pipeline provenance.
+See [marker discovery](docs/MARKERS.md) and [statistical definitions](docs/STATISTICS.md).
+Cell-level comparisons are exploratory. Condition-level inference requires independent biological samples.
+
+### `pseudobulk`
+
+```bash
+kira-scg pseudobulk --input cells.h5ad --layer counts \
+  --group-by cell_type,sample_id --min-cells 10 --format both --out pseudobulk/
+```
+
+The command writes exact integer counts with gene and sample annotations.
+See [pseudobulk](docs/PSEUDOBULK.md) and [metadata import](docs/METADATA.md).
+
 ## Runtime notes
 - Set `KIRA_STATS=1` to print per-stage timings.
-- Matrix is stored internally as gene-by-cell CSC (`usize` indices, `f32` values). Duplicate coordinates are summed and explicit zeros are removed. Integer inputs retain exact counts for export and use floating-point expression for downstream analysis.
+- Matrix is stored internally as gene-by-cell CSC (`usize` indices, `f32` values). Duplicate coordinates are summed and explicit zeros are removed. Exact integer expression is available for rank comparisons and count-based outputs. Statistical moments use `f64`.
 - Load summary reports discovered matrix/features/barcodes paths.
 
-## Visual Validation (Golden Checks)
+The [benchmark guide](docs/BENCHMARKS.md) includes an offline synthetic generator,
+public dataset configurations, and measured runtime and peak memory.
+[PCA optimization](docs/PCA_OPTIMIZATION.md) documents the projection kernels and NumPy comparisons.
+Python and R are optional tools for scientific validation.
+
+## Golden checks
 Use the built-in smoke/golden checker to verify that utility output is still correct on fixed 10x fixtures.
 
 ```bash

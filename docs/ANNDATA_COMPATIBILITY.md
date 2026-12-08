@@ -40,8 +40,8 @@ values. Exact integer expression without count provenance stays available to
 the library as expression. Count QC and normalization require a raw count
 scale.
 
-Negative, nonfinite, overflowing, and nonzero values below the supported
-floating-point range are rejected. Signed transformed expression that contains
+Floating-point inputs use `f32` storage precision. Negative, nonfinite,
+overflowing, and nonzero values below that range are rejected. Signed transformed expression that contains
 negative values is unsupported. HDF5 expression types outside integers and
 floats are unsupported. Newer AnnData dataframe layouts require conversion
 to a supported encoding before import.

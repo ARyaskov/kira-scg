@@ -35,7 +35,7 @@ pub(super) fn load(path: &Path, options: InputOptions<'_>) -> Result<DatasetAndS
             } else {
                 layer.strip_prefix("layers/").unwrap_or_default()
             };
-            if name.is_empty() || name.contains(['/', '\0']) || name == "." || name == ".." {
+            if !valid_component(name) {
                 return Err(Error::invalid(
                     "layer must be X, counts, raw, or layers/<name>",
                 ));
@@ -137,7 +137,7 @@ fn saved_scale(file: &File) -> Result<Option<ExpressionScale>> {
     let data = metadata.dataset("expression_scale").map_err(hdf_error)?;
     require_encoding(&data, "string", "0.2.0")?;
     let text = data.read_scalar::<VarLenUnicode>().map_err(hdf_error)?;
-    serde_json::from_str(text.as_str())
+    serde_json::from_slice(text.as_bytes())
         .map(Some)
         .map_err(|e| Error::invalid(format!("invalid H5AD expression provenance: {e}")))
 }
@@ -391,6 +391,11 @@ fn invalid_index(_: std::num::TryFromIntError) -> Error {
 fn dataframe(group: &Group) -> Result<(Vec<String>, CellMetadata)> {
     require_encoding(group, "dataframe", "0.2.0")?;
     let index_name = string_attr(group, "_index")?;
+    if !valid_component(&index_name) {
+        return Err(Error::invalid(
+            "H5AD dataframe index must name a direct column",
+        ));
+    }
     let index = vector(group, &index_name)?;
     require_encoding(&index, "string-array", "0.2.0")?;
     let ids = super::hdf5_strings::read_strings(&index)?;
@@ -417,14 +422,14 @@ fn dataframe(group: &Group) -> Result<(Vec<String>, CellMetadata)> {
             .read_raw::<VarLenUnicode>()
             .map_err(hdf_error)?
             .iter()
-            .map(|name| name.as_str().to_owned())
-            .collect::<Vec<_>>(),
+            .map(|name| decode_attr(name.as_bytes()))
+            .collect::<Result<Vec<_>>>()?,
         TypeDescriptor::VarLenAscii => order
             .read_raw::<VarLenAscii>()
             .map_err(hdf_error)?
             .iter()
-            .map(|name| name.as_str().to_owned())
-            .collect(),
+            .map(|name| decode_attr(name.as_bytes()))
+            .collect::<Result<Vec<_>>>()?,
         _ if order.size() == 0 => Vec::new(),
         _ => {
             return Err(Error::invalid(
@@ -434,7 +439,7 @@ fn dataframe(group: &Group) -> Result<(Vec<String>, CellMetadata)> {
     };
     let mut metadata = CellMetadata::new(ids.len());
     for name in names {
-        if name == index_name || name.contains(['/', '\0']) {
+        if name == index_name || !valid_component(&name) {
             return Err(Error::invalid(
                 "H5AD dataframe contains an ambiguous column name",
             ));
@@ -487,7 +492,10 @@ fn read_encoded_column(group: &Group) -> Result<Column> {
                 TypeDescriptor::Unsigned(_) => numeric_labels::<u64>(&categories)?,
                 TypeDescriptor::Float(_) => numeric_labels::<f64>(&categories)?,
                 TypeDescriptor::Boolean => numeric_labels::<bool>(&categories)?,
-                _ => super::hdf5_strings::read_strings(&categories)?,
+                _ => {
+                    require_encoding(&categories, "string-array", "0.2.0")?;
+                    super::hdf5_strings::read_strings(&categories)?
+                }
             };
             let codes = vector(group, "codes")?;
             let codes = match descriptor(&codes)? {
@@ -589,21 +597,31 @@ fn string_attr(location: &Location, name: &str) -> Result<String> {
         .and_then(|dtype| dtype.to_descriptor())
         .map_err(hdf_error)?
     {
-        TypeDescriptor::VarLenUnicode => Ok(attr
-            .read_scalar::<VarLenUnicode>()
-            .map_err(hdf_error)?
-            .as_str()
-            .to_owned()),
-        TypeDescriptor::VarLenAscii => Ok(attr
-            .read_scalar::<VarLenAscii>()
-            .map_err(hdf_error)?
-            .as_str()
-            .to_owned()),
+        TypeDescriptor::VarLenUnicode => decode_attr(
+            attr.read_scalar::<VarLenUnicode>()
+                .map_err(hdf_error)?
+                .as_bytes(),
+        ),
+        TypeDescriptor::VarLenAscii => decode_attr(
+            attr.read_scalar::<VarLenAscii>()
+                .map_err(hdf_error)?
+                .as_bytes(),
+        ),
         _ => Err(Error::invalid(format!(
             "H5AD {} attribute {name} must be a string",
             location.name()
         ))),
     }
+}
+
+fn decode_attr(value: &[u8]) -> Result<String> {
+    std::str::from_utf8(value)
+        .map(str::to_owned)
+        .map_err(|error| Error::hdf5("AnnData attribute UTF-8", error))
+}
+
+fn valid_component(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\0']) && name != "." && name != ".."
 }
 
 fn require_encoding(location: &Location, kind: &str, version: &str) -> Result<()> {

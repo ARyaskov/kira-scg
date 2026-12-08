@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import json
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -209,6 +210,24 @@ def test_independent_input(binary):
         assert invalid.returncode != 0
         assert b"count-based QC requires raw count expression" in invalid.stderr
 
+        for layer, scale, matrix, names in (
+            ("X", "raw-real", data.X.toarray(), genes.index.tolist()),
+            ("layers/dense", "raw-real", data.layers["dense"], genes.index.tolist()),
+            ("raw", "raw-integer", data.raw.X.toarray(), data.raw.var_names.tolist()),
+        ):
+            output = out / f"expression-{layer.replace('/', '_')}.h5ad"
+            subprocess.run(
+                [
+                    binary, "qc", "--input", fixture, "--layer", layer, "--expression-scale",
+                    scale, "--min-genes", "0", "--min-cells", "0", "--max-mt", "1",
+                    "--out", output.with_suffix(".json"), "--export-h5ad", output,
+                ],
+                check=True,
+            )
+            roundtrip = anndata.read_h5ad(output)
+            assert roundtrip.var_names.tolist() == names
+            np.testing.assert_array_equal(roundtrip.X.toarray(), matrix.astype(roundtrip.X.dtype))
+
         exported = out / "roundtrip.h5ad"
         subprocess.run(
             [
@@ -235,10 +254,49 @@ def test_independent_input(binary):
             check=True,
         )
         expected = np.stack([counts[:2].sum(0), counts[2]]).astype(np.uint64)
-        np.testing.assert_array_equal(io.mmread(bulk / "counts.mtx").toarray(), expected.T)
+        np.testing.assert_array_equal(io.mmread(bulk / "counts.mtx", spmatrix=False).toarray(), expected.T)
         data = anndata.read_h5ad(bulk / "pseudobulk.h5ad")
         np.testing.assert_array_equal(data.X.toarray(), expected)
         np.testing.assert_array_equal(data.obs["library_size"], expected.sum(axis=1))
+
+        for issue, expected_message in (
+            ("duplicate-index", b"identifiers must be non-empty and unique"),
+            ("invalid-categories", b"invalid categorical dictionary or code"),
+            ("short-numeric-column", b"incorrect length"),
+            ("negative-expression", b"non-negative"),
+        ):
+            malformed = out / f"{issue}.h5ad"
+            shutil.copyfile(fixture, malformed)
+            with h5py.File(malformed, "r+") as file:
+                if issue == "duplicate-index":
+                    file["var/_index"][1] = "g1"
+                if issue == "invalid-categories":
+                    file["obs/cluster/codes"][0] = 8
+                if issue == "short-numeric-column":
+                    del file["obs/score"]
+                    score = file["obs"].create_dataset("score", data=[2.0])
+                    score.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0"})
+                if issue == "negative-expression":
+                    file["X/data"][0] = -1
+            rejected = subprocess.run(
+                [binary, "load", "--input", malformed, "--out", out / "bad.json"],
+                capture_output=True,
+            )
+            assert rejected.returncode != 0
+            assert expected_message in rejected.stderr, rejected.stderr
+            assert not (out / "bad.json").exists()
+
+        for label, options in (
+            ("bad-base", ["--expression-scale", "log1p", "--log-base", "1"]),
+            ("false-integer", ["--expression-scale", "raw-integer"]),
+        ):
+            report = out / f"{label}.json"
+            rejected = subprocess.run(
+                [binary, "load", "--input", fixture, *options, "--out", report],
+                capture_output=True,
+            )
+            assert rejected.returncode != 0
+            assert not report.exists()
 
         with h5py.File(fixture, "r+") as file:
             file["X/indices"][0] = 3
