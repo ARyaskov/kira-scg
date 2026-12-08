@@ -3,21 +3,7 @@ use kira_scio::SoaCscMatrix;
 use crate::Result;
 use crate::hvg::HVGResult;
 
-#[derive(Clone, Copy, Default)]
-struct Moments {
-    count: usize,
-    mean: f64,
-    m2: f64,
-}
-
-impl Moments {
-    fn push(&mut self, value: f64) {
-        self.count += 1;
-        let delta = value - self.mean;
-        self.mean += delta / self.count as f64;
-        self.m2 += delta * (value - self.mean);
-    }
-}
+use crate::stats::{Moments, nonzero_gene_moments};
 
 /// Single-batch Scanpy 1.11.5 Seurat flavor with an explicit top-N cutoff.
 pub(super) fn run(matrix: &SoaCscMatrix, top_n: usize, bins: usize) -> Result<HVGResult> {
@@ -29,19 +15,16 @@ pub(super) fn run(matrix: &SoaCscMatrix, top_n: usize, bins: usize) -> Result<HV
         return Err(crate::Error::invalid("n_cells is zero"));
     }
     // Undo log1p for dispersion. Add the implicit zeros analytically.
-    let mut genes = vec![Moments::default(); matrix.n_genes];
-    for (&gene, &value) in matrix.row_idx.iter().zip(&matrix.values) {
-        genes[gene].push(f64::from(value).exp_m1());
-    }
-    let cells = matrix.n_cells as f64;
+    let genes = nonzero_gene_moments(matrix, |value| f64::from(value).exp_m1());
     let mut selection_means = Vec::with_capacity(genes.len());
     let mut variances = Vec::with_capacity(genes.len());
     let mut dispersions = Vec::with_capacity(genes.len());
     for gene in genes {
-        let count = gene.count as f64;
-        let mean = gene.mean * count / cells;
-        let m2 = gene.m2 + gene.mean.powi(2) * count * (cells - count) / cells;
-        let variance = if cells > 1.0 { m2 / (cells - 1.0) } else { 0.0 };
+        let gene = gene
+            .with_zeros(matrix.n_cells)
+            .ok_or_else(|| crate::Error::invalid("gene has more stored entries than cells"))?;
+        let mean = gene.mean().unwrap_or_default();
+        let variance = gene.sample_variance().unwrap_or_default();
         let safe_mean = if mean == 0.0 { 1e-12 } else { mean };
         selection_means.push(safe_mean.ln_1p());
         variances.push(variance as f32);
@@ -78,10 +61,11 @@ pub(super) fn run(matrix: &SoaCscMatrix, top_n: usize, bins: usize) -> Result<HV
             let group = groups[bin(mean)];
             if !dispersion.is_finite() {
                 f64::NAN
-            } else if group.count == 1 {
+            } else if group.count() == 1 {
                 if dispersion == 0.0 { f64::NAN } else { 1.0 }
             } else {
-                (dispersion - group.mean) / (group.m2 / (group.count - 1) as f64).sqrt()
+                (dispersion - group.mean().unwrap_or_default())
+                    / group.sample_variance().unwrap_or(f64::NAN).sqrt()
             }
         })
         .collect();

@@ -1,6 +1,7 @@
 use kira_scio::SoaCscMatrix;
 
 use crate::error::{Error, Result};
+use crate::stats::cell_entries;
 use crate::types::{Dataset, Gene};
 
 pub struct CellQC {
@@ -43,7 +44,6 @@ fn compute_cell_qc_with(
     let mut pct_mt = vec![0f32; n_cells];
 
     let col_ptr = &matrix.col_ptr;
-    let row_idx = &matrix.row_idx;
     let mito_flags = mito_flags.as_slice();
 
     let work = |c: usize, out_counts: &mut f64, out_n_genes: &mut u32, out_pct: &mut f32| {
@@ -51,8 +51,8 @@ fn compute_cell_qc_with(
         let end = col_ptr[c + 1];
         let mut sum = 0f64;
         let mut mt_sum = 0f64;
-        for (offset, &r) in row_idx[start..end].iter().enumerate() {
-            let v = value(start + offset);
+        for (r, position) in cell_entries(matrix, c) {
+            let v = value(position);
             sum += v;
             if mito_flags[r] {
                 mt_sum += v;

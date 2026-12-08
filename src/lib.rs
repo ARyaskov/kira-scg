@@ -10,6 +10,7 @@ pub mod pca;
 pub mod pipeline;
 pub mod qc;
 pub mod simd;
+pub mod stats;
 pub mod types;
 
 pub use error::{Error, Result};
