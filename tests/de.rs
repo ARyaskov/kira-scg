@@ -208,3 +208,104 @@ fn welch_reports_undefined_or_invalid_inputs() {
         TestStatus::InvalidInput
     );
 }
+
+#[test]
+fn wilcoxon_matches_scipy_with_negatives_zeros_and_ties() {
+    use kira_scg::de::{Alternative, TestStatus, WilcoxonOptions, wilcoxon_sparse};
+
+    for (continuity_correction, alternative, p) in [
+        (false, Alternative::TwoSided, 0.5518446008772844),
+        (false, Alternative::Greater, 0.7240776995613578),
+        (false, Alternative::Less, 0.2759223004386422),
+        (true, Alternative::TwoSided, 0.6100524768414184),
+        (true, Alternative::Greater, 0.7517471579486987),
+        (true, Alternative::Less, 0.3050262384207092),
+    ] {
+        let result = wilcoxon_sparse(
+            &[-2.0, 3.0, 3.0],
+            5,
+            &[-1.0, 3.0, 4.0, 4.0],
+            7,
+            WilcoxonOptions {
+                alternative,
+                continuity_correction,
+                tie_correction: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.status, TestStatus::Ok);
+        assert_eq!(result.u, Some(14.0));
+        assert_eq!(result.auroc, Some(0.4));
+        assert!((result.p_value.unwrap() - p).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn wilcoxon_pairwise_reranks_and_one_vs_rest_reuses_the_full_population() {
+    use kira_scg::de::WilcoxonOptions;
+
+    let (dataset, groups) = fixture(ExpressionScale::RawRealCounts);
+    let analysis = DifferentialExpression::new(&dataset, &groups).unwrap();
+    let mut pair = analysis
+        .wilcoxon(
+            Contrasts::Pairwise {
+                group: 2,
+                reference: 1,
+            },
+            WilcoxonOptions::default(),
+        )
+        .unwrap();
+    let pairwise = pair.gene(0).unwrap()[0];
+    assert_eq!(pairwise.u, Some(2.0));
+    assert_eq!(pairwise.auroc, Some(1.0));
+    let mut rest = analysis
+        .wilcoxon(Contrasts::AllVsRest, WilcoxonOptions::default())
+        .unwrap();
+    let rest = rest.gene(0).unwrap();
+    assert_eq!(
+        rest.iter()
+            .map(|result| result.u.unwrap())
+            .collect::<Vec<_>>(),
+        [2.5, 1.5, 4.0]
+    );
+}
+
+#[test]
+fn wilcoxon_preserves_rank_for_u64_neighbors_and_handles_huge_zero_blocks() {
+    use kira_scg::de::{TestStatus, WilcoxonOptions, wilcoxon_sparse};
+    use kira_scg::types::CscInput;
+
+    let (dataset, groups) = fixture(ExpressionScale::RawRealCounts);
+    let exact = Dataset::new_integer(
+        CscInput {
+            n_cells: 6,
+            n_genes: 2,
+            col_ptr: vec![0, 1, 1, 2, 2, 2, 2],
+            row_idx: vec![0, 0],
+            values: vec![u64::MAX, u64::MAX - 1],
+        },
+        dataset.genes().to_vec(),
+        dataset.cells().to_vec(),
+    )
+    .unwrap();
+    let analysis = DifferentialExpression::new(&exact, &groups).unwrap();
+    let mut pair = analysis
+        .wilcoxon(
+            Contrasts::Pairwise {
+                group: 0,
+                reference: 1,
+            },
+            WilcoxonOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(pair.gene(0).unwrap()[0].u, Some(2.5));
+
+    let all_zero = wilcoxon_sparse(&[], 1, &[], 1_000_000, WilcoxonOptions::default()).unwrap();
+    assert_eq!(all_zero.status, TestStatus::ZeroVariance);
+    assert_eq!(all_zero.auroc, Some(0.5));
+    assert_eq!(all_zero.p_value, None);
+    let rare = wilcoxon_sparse(&[1.0], 1, &[], 1_000_000, WilcoxonOptions::default()).unwrap();
+    assert_eq!(rare.status, TestStatus::Ok);
+    assert_eq!(rare.auroc, Some(1.0));
+    assert!((rare.z_score.unwrap() - 1_000f64).abs() < 1e-10);
+}

@@ -60,3 +60,20 @@ error and an undefined test, even when the means differ. These rows carry a
 status and missing statistic and p-value. SciPy and Scanpy apply different
 conventions for some degenerate tests. Nondegenerate fixture expectations use
 SciPy's unequal-variance test, including a two-sided p-value near 2.6e-136.
+
+## Wilcoxon rank-sum and AUROC
+
+Wilcoxon uses average ranks for ties and assigns all implicit zeros one
+analytical rank block. All one-vs-rest comparisons share a sort for each gene.
+Pairwise ranks are computed over only the selected groups because other cells
+would change both ranks and tie correction. The signed sparse library function
+ranks negative values before zero. Dataset-based ranking uses exact unsigned
+integers when available.
+
+The reported U and AUROC are oriented toward the group. AUROC equals U divided
+by the number of cross-group pairs and counts ties as half a success. The
+normal approximation uses tie correction by default. The z-score is
+uncorrected and the p-value can optionally use a half-rank continuity
+correction. With tie correction, entirely tied expression has U equal to half
+the pair count and AUROC equal to 0.5, with a zero-variance status and missing
+z-score and p-value. Empty groups have no statistic. These are asymptotic tests.

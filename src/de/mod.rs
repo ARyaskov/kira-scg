@@ -8,8 +8,10 @@ use crate::types::{Dataset, ExpressionScale};
 use crate::{Error, Result};
 
 mod welch;
+mod wilcoxon;
 
 pub use welch::{WelchResult, welch};
+pub use wilcoxon::{WilcoxonAnalysis, WilcoxonOptions, WilcoxonResult, wilcoxon_sparse};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
