@@ -77,7 +77,7 @@ H5AD annotations with `--group-by`. To benchmark pseudobulk, provide
 a categorical biological sample identifier named `sample_id` and select a
 layer with exact integer count provenance.
 
-## Measured migration results
+## Historical migration results
 
 Both release binaries were built with Rust 1.100.0 on Linux x86-64
 with an Intel Core i7-12700. The reference is kira-scg commit
@@ -110,6 +110,34 @@ configurations. See [PCA optimization](PCA_OPTIMIZATION.md) for the original
 projection comparison and [statistics](STATISTICS.md) and
 [pseudobulk](PSEUDOBULK.md) for the original kernel comparisons.
 
+## Million-cell Wilcoxon follow-up
+
+The follow-up used the same unpacked synthetic MEX with 1,000,000 cells,
+2,000 genes, and 8,000,000 stored entries. All release builds used Rust
+1.100.0 on the host above. Each command requested four threads, used eight
+clusters, and retained 20 markers per contrast. Processes were pinned to the
+same four physical performance cores with `taskset -c 0,2,4,6`. Each build
+ran twice, with the second round in reverse order.
+
+| Build | Wall time (s) | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| kira-scio 0.1.0, `8caaeca` | 1.528-1.615 | 400,204 |
+| kira-scio 0.3.0, `a9719a4` | 1.530-1.546 | 368,084 |
+| kira-scio 0.3.0 with Matrix Market line-buffer reuse | 1.475-1.483 | 366,560 |
+
+Separate phase timings for the original and migrated builds put CSC
+construction at 11 ms and 36 ms, respectively. The migration added row-index
+conversion and validation in the kira-scio constructor after local
+canonicalization. Wilcoxon testing took 65 ms before migration and 62-66 ms
+after it. In the phase runs, Matrix Market coordinate decoding and assembly
+took 657-691 ms, and metadata import took 506-540 ms.
+
+Reusing one line buffer during coordinate decoding removes a temporary string
+allocation per record while preserving CSC validation. The two follow-up
+runs were 55 and 62 ms faster than the initial 0.3.0 build. Wilcoxon testing
+took 63-70 ms with the buffer change. All six marker tables matched byte for
+byte across the release runs.
+
 ## Scientific reference checks
 
 The CI reference job pins AnnData 0.12.10 and Scanpy 1.11.5 to the project's
@@ -140,8 +168,6 @@ workload accounted for 359-366 ms of the PCA phase. Input loading
 took 773-786 ms. Measure QR, SVD, score multiplication, and
 result materialization separately to localize the rest of the PCA phase.
 
-The million-cell Wilcoxon tests took 63-73 ms, and pseudobulk
-aggregation took 22 ms in both runs. Time decoding and barcode
-alignment separately to localize the remaining command time. For a larger
-number of contrasts, measure the correction and ranking buffers independently
-of the gene index.
+Million-cell pseudobulk aggregation took 22 ms in both migration runs.
+For a larger number of marker contrasts, measure the correction and ranking
+buffers independently of the gene index.

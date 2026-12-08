@@ -142,7 +142,7 @@ pub fn load_with_options(path: &Path, options: InputOptions<'_>) -> Result<Datas
     load_10x_dir(path)
 }
 
-fn open_maybe_gz(path: &Path) -> Result<impl BufRead> {
+fn open_maybe_gz(path: &Path) -> Result<impl BufRead + use<>> {
     let file = File::open(path).map_err(|error| Error::io(path, error))?;
     let reader: Box<dyn Read> = if path
         .extension()
@@ -190,8 +190,9 @@ pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
         .filter(|path| matches_mex_prefix(path, prefix, "barcodes.tsv"))
         .ok_or_else(|| Error::invalid("missing required file: barcodes.tsv(.gz)"))?;
 
-    let mut lines = open_maybe_gz(&paths.matrix)?.lines();
-    let (matrix_market, integer) = read_matrix_market_header(&paths.matrix, &mut lines)?;
+    let mut reader = open_maybe_gz(&paths.matrix)?;
+    let (matrix_market, integer) =
+        read_matrix_market_header(&paths.matrix, &mut reader.by_ref().lines())?;
     let mut genes = Vec::new();
     for row in open_maybe_gz(&features)?.lines() {
         let row = row.map_err(|error| Error::io(&features, error))?;
@@ -223,13 +224,13 @@ pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
     let matrix = if integer {
         InputMatrix::Integer(read_matrix_market_entries(
             &paths.matrix,
-            lines,
+            &mut reader,
             &matrix_market,
         )?)
     } else {
         InputMatrix::Real(read_matrix_market_entries(
             &paths.matrix,
-            lines,
+            &mut reader,
             &matrix_market,
         )?)
     };
@@ -302,14 +303,22 @@ fn read_matrix_market_header(
 
 fn read_matrix_market_entries<T: std::str::FromStr>(
     path: &Path,
-    lines: impl Iterator<Item = std::io::Result<String>>,
+    reader: &mut impl BufRead,
     header: &MatrixMarketSummary,
 ) -> Result<CscInput<T>> {
     let mut columns: Vec<Vec<_>> = (0..header.reported_cols).map(|_| Vec::new()).collect();
     let mut records = 0;
-    for line in lines {
-        let line = line.map_err(|error| Error::io(path, error))?;
-        let line = line.trim();
+    let mut buffer = String::new();
+    loop {
+        buffer.clear();
+        if reader
+            .read_line(&mut buffer)
+            .map_err(|error| Error::io(path, error))?
+            == 0
+        {
+            break;
+        }
+        let line = buffer.trim();
         if line.is_empty() || line.starts_with('%') {
             continue;
         }

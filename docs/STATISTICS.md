@@ -91,7 +91,8 @@ selection filters. These buffers can dominate memory when there are many
 contrasts or selection criteria are broad.
 
 This historical kernel comparison used kira-scio 0.1.0. See
-[current benchmarks](BENCHMARKS.md) for measurements on kira-scio 0.3.0.
+[the million-cell Wilcoxon follow-up](BENCHMARKS.md#million-cell-wilcoxon-follow-up)
+for measurements on kira-scio 0.3.0.
 
 For a synthetic million-cell, 2,000-gene, eight-group run with 8 million nonzeros,
 the Wilcoxon command took 1.74 s before parallel batching and 1.54 s after it,

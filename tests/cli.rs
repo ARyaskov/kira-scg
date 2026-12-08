@@ -78,7 +78,7 @@ fn matrix_market_checks_record_count_before_canonicalization() {
     fs::write(input.join("barcodes.tsv"), "c1\nc2\n").unwrap();
     let matrix = input.join("matrix.mtx");
     let report = scratch.join("summary.json");
-    let records = "1 1 5\n1 1 7\n2 1 0\n2 2 3\n";
+    let records = "1 1 5\r\n% comment between records\r\n\r\n1 1 7\r\n2 1 0\r\n2 2 3";
     for declared in [3, 4, 5] {
         fs::write(
             &matrix,
