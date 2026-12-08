@@ -1,4 +1,6 @@
-//! Randomized PCA with implicit centering: Y = XΩ, Q = qr(Y), B = QᵀX.
+//! Randomized PCA with implicit centering and a sparse range finder.
+
+use std::time::Instant;
 
 use faer::linalg::matmul::matmul;
 use faer::linalg::solvers::Svd;
@@ -8,6 +10,8 @@ use rand_distr::{Distribution, StandardNormal};
 
 use crate::hvg::HVGResult;
 use crate::pca::{PCAConfig, PCAResult};
+use crate::pipeline::log_step;
+use crate::stats::Moments;
 use crate::types::Dataset;
 use crate::{Error, Matrix, Result};
 
@@ -115,22 +119,23 @@ impl<'a> CenteredExpression<'a> {
         for (selected, &gene) in genes.iter().enumerate() {
             gene_map[gene] = selected;
         }
-        let mut means = vec![0.0; genes.len()];
-        let mut uncentered_sum_squares = 0.0;
+        let mut moments = vec![Moments::default(); genes.len()];
         for (&gene, &value) in matrix.row_idx.iter().zip(&matrix.values) {
             let gene = gene_map[gene];
             if gene != usize::MAX {
-                let value = f64::from(value);
-                means[gene] += value;
-                uncentered_sum_squares += value * value;
+                moments[gene].push(f64::from(value));
             }
         }
-        let n_cells = matrix.n_cells as f64;
-        for mean in &mut means {
-            *mean /= n_cells;
+        let mut means = Vec::with_capacity(genes.len());
+        let mut sum_squares = 0.0;
+        for moments in moments {
+            let including_zeros = moments
+                .with_zeros(matrix.n_cells)
+                .expect("canonical CSC contains at most one expression value per cell");
+            means.push(including_zeros.mean().unwrap_or_default());
+            sum_squares +=
+                including_zeros.population_variance().unwrap_or_default() * matrix.n_cells as f64;
         }
-        let correction = n_cells * means.iter().map(|mean| mean * mean).sum::<f64>();
-        let sum_squares = (uncentered_sum_squares - correction).max(0.0);
         Self {
             matrix,
             gene_map,
@@ -151,6 +156,17 @@ impl<'a> CenteredExpression<'a> {
     }
 
     fn multiply(&self, rhs: &Mat<f64>, par: Par) -> Mat<f64> {
+        let start = Instant::now();
+        let output = if rhs.ncols() < SKETCH_BLOCK {
+            self.multiply_columns(rhs, par)
+        } else {
+            self.multiply_blocks(rhs, par)
+        };
+        log_step("pca-forward", start, "");
+        output
+    }
+
+    fn multiply_columns(&self, rhs: &Mat<f64>, par: Par) -> Mat<f64> {
         project_columns(self.matrix.n_cells, rhs, par, |weights, out| {
             let shift = self
                 .means
@@ -167,6 +183,17 @@ impl<'a> CenteredExpression<'a> {
     }
 
     fn transpose_multiply(&self, rhs: &Mat<f64>, par: Par) -> Mat<f64> {
+        let start = Instant::now();
+        let output = if rhs.ncols() < SKETCH_BLOCK {
+            self.transpose_multiply_columns(rhs, par)
+        } else {
+            self.transpose_multiply_blocks(rhs, par)
+        };
+        log_step("pca-transpose", start, "");
+        output
+    }
+
+    fn transpose_multiply_columns(&self, rhs: &Mat<f64>, par: Par) -> Mat<f64> {
         project_columns(self.means.len(), rhs, par, |weights, out| {
             let sum: f64 = weights.iter().sum();
             for (value, mean) in out.iter_mut().zip(&self.means) {
@@ -179,6 +206,100 @@ impl<'a> CenteredExpression<'a> {
             }
         })
     }
+
+    fn multiply_blocks(&self, rhs: &Mat<f64>, par: Par) -> Mat<f64> {
+        project_blocks(self.matrix.n_cells, rhs.ncols(), par, |start, output| {
+            let source = block_columns(rhs, start, output.len());
+            let weights: Vec<_> = (0..self.means.len())
+                .map(|gene| source.map(|column| column[gene]))
+                .collect();
+            let mut shifts = [0.0; SKETCH_BLOCK];
+            for (&mean, weights) in self.means.iter().zip(&weights) {
+                for (shift, &weight) in shifts.iter_mut().zip(weights) {
+                    *shift += mean * weight;
+                }
+            }
+            for shift in &mut shifts {
+                *shift = -*shift;
+            }
+            for cell in 0..self.matrix.n_cells {
+                let mut scores = shifts;
+                for (gene, value) in self.cell_values(cell) {
+                    for (score, &weight) in scores.iter_mut().zip(&weights[gene]) {
+                        *score += value * weight;
+                    }
+                }
+                for (column, score) in output.iter_mut().zip(scores) {
+                    column[cell] = score;
+                }
+            }
+        })
+    }
+
+    fn transpose_multiply_blocks(&self, rhs: &Mat<f64>, par: Par) -> Mat<f64> {
+        project_blocks(self.means.len(), rhs.ncols(), par, |start, output| {
+            let weights = block_columns(rhs, start, output.len());
+            let sums = weights.map(|column| column.iter().copied().sum::<f64>());
+            let mut projected: Vec<_> = self
+                .means
+                .iter()
+                .map(|mean| sums.map(|sum| -mean * sum))
+                .collect();
+            for cell in 0..self.matrix.n_cells {
+                let w = weights.map(|column| column[cell]);
+                for (gene, value) in self.cell_values(cell) {
+                    for (entry, weight) in projected[gene].iter_mut().zip(w) {
+                        *entry += value * weight;
+                    }
+                }
+            }
+            for (gene, row) in projected.into_iter().enumerate() {
+                for (column, value) in output.iter_mut().zip(row) {
+                    column[gene] = value;
+                }
+            }
+        })
+    }
+}
+
+const SKETCH_BLOCK: usize = 4;
+
+fn block_columns(rhs: &Mat<f64>, start: usize, width: usize) -> [&[f64]; SKETCH_BLOCK] {
+    // The last block may be short. Extra lanes borrow its last column and their
+    // results are discarded, preserving the fixed-size arithmetic in the hot loop.
+    std::array::from_fn(|lane| rhs.col_as_slice(start + lane.min(width - 1)))
+}
+
+fn project_blocks(
+    rows: usize,
+    columns: usize,
+    par: Par,
+    fill: impl Fn(usize, &mut [&mut [f64]]) + Sync,
+) -> Mat<f64> {
+    let mut output = Mat::<f64>::zeros(rows, columns);
+    let mut views: Vec<_> = output
+        .col_iter_mut()
+        .map(|out| {
+            out.try_as_col_major_mut()
+                .expect("owned matrix columns are contiguous")
+                .as_slice_mut()
+        })
+        .collect();
+    #[cfg(feature = "threads")]
+    if matches!(par, Par::Rayon(_)) {
+        use rayon::prelude::*;
+        views
+            .par_chunks_mut(SKETCH_BLOCK)
+            .enumerate()
+            .for_each(|(block, columns)| fill(block * SKETCH_BLOCK, columns));
+        return output;
+    }
+    #[cfg(not(feature = "threads"))]
+    let _ = par;
+    for (block, columns) in views.chunks_mut(SKETCH_BLOCK).enumerate() {
+        fill(block * SKETCH_BLOCK, columns);
+    }
+    output
 }
 
 fn project_columns(
@@ -221,4 +342,57 @@ fn row_major(matrix: MatRef<'_, f64>) -> Vec<f32> {
     (0..matrix.nrows())
         .flat_map(|row| (0..matrix.ncols()).map(move |column| matrix[(row, column)] as f32))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sketch_blocks_match_scalar_columns_with_sparse_hvg_selection() {
+        let matrix = Matrix {
+            n_cells: 5,
+            n_genes: 4,
+            col_ptr: vec![0, 3, 4, 4, 5, 7],
+            row_idx: vec![0, 1, 3, 2, 0, 1, 3],
+            values: vec![0.1, 1000.0, 5.0, 40.0, 0.5, 2000.0, 9.0],
+        };
+        let expression = CenteredExpression::new(&matrix, &[0, 2, 3]);
+        let forward_weights =
+            Mat::from_fn(3, 7, |row, col| (row as f64 + 0.37) * (col as f64 - 1.3));
+        let transpose_weights =
+            Mat::from_fn(5, 7, |row, col| (row as f64 + 0.2) * (col as f64 - 2.4));
+        for (left, right) in [
+            (
+                expression.multiply_columns(&forward_weights, Par::Seq),
+                expression.multiply_blocks(&forward_weights, Par::Seq),
+            ),
+            (
+                expression.transpose_multiply_columns(&transpose_weights, Par::Seq),
+                expression.transpose_multiply_blocks(&transpose_weights, Par::Seq),
+            ),
+        ] {
+            for (left, right) in left.col_iter().zip(right.col_iter()) {
+                for (left, right) in left.iter().zip(right.iter()) {
+                    assert!((left - right).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn centered_norm_preserves_variation_near_a_large_offset() {
+        let cells = 20_000usize;
+        let mut matrix = Matrix {
+            n_cells: cells,
+            n_genes: 1,
+            col_ptr: (0..=cells).collect(),
+            row_idx: vec![0; cells],
+            values: vec![100_000_000.0; cells],
+        };
+        matrix.values[0] += 8.0;
+        let expression = CenteredExpression::new(&matrix, &[0]);
+        let expected = 64.0 * (1.0 - 1.0 / cells as f64);
+        assert!((expression.sum_squares - expected).abs() < 1e-4);
+    }
 }
