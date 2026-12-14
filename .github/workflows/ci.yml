@@ -169,10 +169,10 @@ jobs:
         with:
           use-public-rspm: true
 
-      - name: Install libcurl development files for Rhdf5lib
+      - name: Install system dependencies for R reference checks
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libglpk40
 
       - name: Verify H5AD and statistics with R references
         run: |
