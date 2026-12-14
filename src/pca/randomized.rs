@@ -59,31 +59,51 @@ pub fn run_randomized_pca(
     let projection = CenteredExpression::new(dataset.matrix(), &genes);
     let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EED_5EED);
     let omega = Mat::from_fn(n_hvg, width, |_, _| StandardNormal.sample(&mut rng));
-    let mut q = projection.multiply(&omega, par).qr().compute_thin_Q();
+    let orthogonalize = |matrix: Mat<f64>| {
+        let started = Instant::now();
+        let q = matrix.qr().compute_thin_Q();
+        log_step("pca-qr", started, "");
+        q
+    };
+    let mut q = orthogonalize(projection.multiply(&omega, par));
     drop(omega);
 
     for _ in 0..config.power_iters {
-        let z = projection.transpose_multiply(&q, par).qr().compute_thin_Q();
-        q = projection.multiply(&z, par).qr().compute_thin_Q();
+        let z = orthogonalize(projection.transpose_multiply(&q, par));
+        q = orthogonalize(projection.multiply(&z, par));
     }
 
     let bt = projection.transpose_multiply(&q, par);
+    let svd_started = Instant::now();
     let svd = Svd::new_thin(bt.transpose())
         .map_err(|error| Error::linalg("pca:svd", format!("{error:?}")))?;
     drop(bt);
+    log_step("pca-svd", svd_started, "");
 
-    let mut scores = Mat::<f64>::zeros(n_cells, n_components);
-    matmul(
-        scores.as_mut(),
-        Accum::Replace,
-        q.as_ref(),
-        svd.U().subcols(0, n_components),
-        1.0,
-        par,
-    );
+    let started = Instant::now();
+    let mut scores = vec![0.0f32; n_cells * n_components];
+    let block_size = n_cells.min(8192);
+    let mut block = Mat::<f64>::zeros(block_size, n_components);
+    for (batch, output) in scores.chunks_mut(block_size * n_components).enumerate() {
+        let rows = output.len() / n_components;
+        matmul(
+            block.as_mut().subrows_mut(0, rows),
+            Accum::Replace,
+            q.as_ref().subrows(batch * block_size, rows),
+            svd.U().subcols(0, n_components),
+            1.0,
+            par,
+        );
+        for (row, target) in output.chunks_exact_mut(n_components).enumerate() {
+            for (col, value) in target.iter_mut().enumerate() {
+                *value = (block[(row, col)] * svd.S()[col]) as f32;
+            }
+        }
+    }
+    log_step("pca-scores", started, "");
     let mut explained_variance = Vec::with_capacity(n_components);
     let mut explained_variance_ratio = Vec::with_capacity(n_components);
-    for (component, scores) in scores.col_iter_mut().enumerate() {
+    for component in 0..n_components {
         let sigma = svd.S()[component];
         let sum_squares = sigma * sigma;
         explained_variance.push((sum_squares / (n_cells - 1) as f64) as f32);
@@ -93,14 +113,11 @@ pub fn run_randomized_pca(
             0.0
         };
         explained_variance_ratio.push(ratio as f32);
-        for score in scores.iter_mut() {
-            *score *= sigma;
-        }
     }
     Ok(PCAResult {
         components: row_major(svd.V().subcols(0, n_components).transpose()),
         genes,
-        scores: row_major(scores.as_ref()),
+        scores,
         explained_variance,
         explained_variance_ratio,
     })

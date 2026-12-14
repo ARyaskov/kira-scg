@@ -16,10 +16,13 @@ round to `f32` after `f64` accumulation, which can change results near a ranking
 boundary.
 
 Per-gene moments require a single traversal of the stored entries and one
-accumulator per gene. Analyses requiring gene-major access can build a
-`GeneIndex` in linear time. It borrows the source values and stores two machine
-words per nonzero plus one offset per gene and an end sentinel. The index is
-unnecessary for CSC scans that can accumulate in place.
+accumulator per gene. Wilcoxon borrows source values through a compact
+gene-major index. Each entry uses two 32-bit indices when both dimensions
+fit, with wider positions or cell indices as needed. The CLI limits index
+entry storage using `--index-memory-mb` and scans the CSC in consecutive
+gene blocks if a single index would exceed that budget. Each block also
+needs offsets and a cursor per gene. The Welch CLI scans CSC into bounded
+gene-by-group accumulators and skips the gene-major index.
 
 ## Group statistics and effect sizes
 
@@ -29,11 +32,10 @@ one-vs-rest comparison contains all other assigned cells. Sample variance,
 mean, and detection include implicit zeros, and detection counts nonzero
 expression. Reported means are on the stored scale.
 
-The statistics walker uses one gene-major index and a workspace proportional
-to the number of groups. Each gene's sparse entries are scanned once and
-accumulated by group. Prefix and suffix Chan merges provide the complement of
-each group in linear time in the number of groups. This avoids subtracting
-nearly equal global and group moments.
+The statistics walker accumulates a gene's sparse entries by group in cell
+order. Prefix and suffix Chan merges provide the complement of each group
+in linear time in the number of groups. This avoids subtracting nearly
+equal global and group moments.
 
 For log1p data stored using base `b`, the inverse is `expm1(x * ln(b))`.
 Scanpy-style fold change compares `log2(inverse(mean(x)) + pseudocount)`.
@@ -72,23 +74,43 @@ integers when available.
 
 The reported U and AUROC are oriented toward the group. AUROC equals U divided
 by the number of cross-group pairs and counts ties as half a success. The
-normal approximation uses tie correction by default. The z-score is
+normal approximation uses tie correction by default. Its z-score is
 uncorrected and the p-value can optionally use a half-rank continuity
 correction. With tie correction, entirely tied expression has U equal to half
 the pair count and AUROC equal to 0.5, with a zero-variance status and missing
-z-score and p-value. Empty groups have no statistic. These are asymptotic tests.
+z-score and p-value. Empty groups have no statistic.
+
+`--pvalue-method auto` uses a tied exact null when the smaller group or minority
+rank block has at most 256 observations for a two-level gene, the full sample
+has at most 16 observations, or at most 12 observations fall outside the
+largest tie block. Where exact is unavailable, it uses permutation if the
+smaller group has at most eight cells or fewer than five expected observations
+outside the largest tie block. It otherwise uses the normal approximation.
+For an explicit exact request, the two-level null is hypergeometric.
+For more levels, the implementation enumerates feasible per-rank-block counts
+weighted by the number of label assignments. It rejects inputs outside its
+enumeration limits and reports that permutation is available.
+
+Exact and permutation tails include the observed statistic. A two-sided
+p-value is twice the smaller tail, capped at one. Monte Carlo permutation
+samples labels without replacement within each draw and adds one to the
+numerator and denominator. Its minimum one-sided p-value is
+`1 / (permutations + 1)`. This resolution can constrain significance after
+correction over many genes. Ranking and adjustment operate on log
+probabilities to preserve distinctions below the ordinary floating-point
+range. Fixed seeds reproduce the Monte Carlo results within the same release.
 
 ## Parallel marker analysis
 
-Threaded builds can process genes in parallel. Workers have their own reusable
+Threaded builds can process Wilcoxon genes in parallel. Workers have reusable
 group and rank workspaces and read the same gene index. Rows are consumed in
 gene order after each batch, so the output order and test calculations match
 the sequential path. Small datasets or workloads with few genes use one
 workspace. Concurrent batches hold approximately 8,192 result rows, in addition
-to the workspace arrays. Family-level correction still stores p-values across
-genes for each contrast, and output ranking stores candidates that match the
-selection filters. These buffers can dominate memory when there are many
-contrasts or selection criteria are broad.
+to the workspace arrays. Family-level correction stores log probabilities
+across genes for each contrast. With `--top K`, only K complete marker records
+per contrast are retained. Unbounded output stores every candidate that passes
+the selection filters.
 
 This historical kernel comparison used kira-scio 0.1.0. See
 [the million-cell Wilcoxon follow-up](BENCHMARKS.md#million-cell-wilcoxon-follow-up)

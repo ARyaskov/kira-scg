@@ -19,4 +19,5 @@ pub mod types;
 
 pub use error::{Error, Result};
 
-pub use kira_scio::SoaCscMatrix as Matrix;
+mod matrix;
+pub use matrix::Matrix;

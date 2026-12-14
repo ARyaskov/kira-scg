@@ -119,8 +119,22 @@ enum ImportColumn {
     Numeric(Vec<f64>),
 }
 
+#[derive(Debug, Default, Clone, Copy, clap::ValueEnum)]
+pub enum ConflictPolicy {
+    Error,
+    #[default]
+    Replace,
+    Rename,
+}
+
 #[derive(Debug)]
 pub enum Column {
+    Integer(Vec<i64>),
+    NullableInteger(Vec<i64>, Vec<bool>),
+    Unsigned(Vec<u64>),
+    NullableUnsigned(Vec<u64>, Vec<bool>),
+    Boolean(Vec<bool>),
+    NullableBoolean(Vec<bool>, Vec<bool>),
     Categorical(Categorical),
     /// NaN denotes a missing value.
     Numeric(Vec<f64>),
@@ -145,6 +159,27 @@ impl CellMetadata {
             return Err(Error::invalid("invalid metadata column name"));
         }
         let len = match &column {
+            Column::Integer(v) => v.len(),
+            Column::NullableInteger(v, mask) => {
+                if mask.len() != v.len() {
+                    return Err(Error::invalid("metadata mask length mismatch"));
+                }
+                v.len()
+            }
+            Column::Unsigned(v) => v.len(),
+            Column::NullableUnsigned(v, mask) => {
+                if mask.len() != v.len() {
+                    return Err(Error::invalid("metadata mask length mismatch"));
+                }
+                v.len()
+            }
+            Column::Boolean(v) => v.len(),
+            Column::NullableBoolean(v, mask) => {
+                if mask.len() != v.len() {
+                    return Err(Error::invalid("metadata mask length mismatch"));
+                }
+                v.len()
+            }
             Column::Categorical(values) => values.codes().len(),
             Column::Numeric(values) => {
                 if values.iter().any(|value| value.is_infinite()) {
@@ -165,6 +200,98 @@ impl CellMetadata {
         }
         self.columns.insert(name, column);
         Ok(())
+    }
+
+    pub(crate) fn composite_key(&mut self, columns: &[String], name: &str) -> Result<()> {
+        let names: Vec<_> = columns.iter().map(String::as_str).collect();
+        let groups = self.group_by(&names, 1)?;
+        let labels = groups
+            .groups
+            .iter()
+            .map(|g| {
+                if g.labels.iter().any(String::is_empty) {
+                    return Err(Error::invalid("empty composite sample key"));
+                }
+                serde_json::to_string(&g.labels).map_err(|e| Error::invalid(e.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let codes = groups
+            .iter()
+            .map(|v| {
+                v.map_or(Ok(-1), |i| {
+                    i32::try_from(i).map_err(|_| Error::invalid("too many sample keys"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.insert(
+            name.to_owned(),
+            Column::Categorical(Categorical::new(labels, codes, false)?),
+        )
+    }
+
+    pub(crate) fn categorize(&mut self, name: &str) -> Result<()> {
+        let column = self
+            .columns
+            .get_mut(name)
+            .ok_or_else(|| Error::invalid(format!("missing metadata column {name}")))?;
+        if matches!(column, Column::Categorical(_)) {
+            return Ok(());
+        }
+        let mut builder = CategoryBuilder::new(self.rows);
+        for row in 0..self.rows {
+            let label = match &*column {
+                Column::Integer(v) => v[row].to_string(),
+                Column::NullableInteger(v, mask) => {
+                    if mask[row] {
+                        continue;
+                    }
+                    v[row].to_string()
+                }
+                Column::Unsigned(v) => v[row].to_string(),
+                Column::NullableUnsigned(v, mask) => {
+                    if mask[row] {
+                        continue;
+                    }
+                    v[row].to_string()
+                }
+                Column::Boolean(v) => v[row].to_string(),
+                Column::NullableBoolean(v, mask) => {
+                    if mask[row] {
+                        continue;
+                    }
+                    v[row].to_string()
+                }
+                Column::Numeric(v) if v[row].is_nan() => continue,
+                Column::Numeric(v)
+                    if v[row].fract() == 0.0 && v[row].abs() < 9007199254740992.0 =>
+                {
+                    (v[row] as i64).to_string()
+                }
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "column {name} requires exact integer labels"
+                    )));
+                }
+            };
+            builder.set(row, &label)?;
+        }
+        *column = Column::Categorical(builder.finish());
+        Ok(())
+    }
+
+    pub fn binary_flag(&self, name: &str, row: usize) -> Option<bool> {
+        match self.column(name)? {
+            Column::Boolean(v) => Some(v[row]),
+            Column::NullableBoolean(v, mask) if !mask[row] => Some(v[row]),
+            Column::NullableInteger(v, mask) if !mask[row] && matches!(v[row], 0 | 1) => {
+                Some(v[row] == 1)
+            }
+            Column::NullableUnsigned(v, mask) if !mask[row] && v[row] < 2 => Some(v[row] == 1),
+            Column::Integer(v) if matches!(v[row], 0 | 1) => Some(v[row] == 1),
+            Column::Unsigned(v) if v[row] < 2 => Some(v[row] == 1),
+            Column::Numeric(v) if matches!(v[row], 0.0 | 1.0) => Some(v[row] == 1.0),
+            _ => None,
+        }
     }
 
     pub fn column(&self, name: &str) -> Option<&Column> {
@@ -200,6 +327,21 @@ impl CellMetadata {
             match column {
                 Column::Categorical(values) => retain_cells(&mut values.codes, keep),
                 Column::Numeric(values) => retain_cells(values, keep),
+                Column::Integer(values) => retain_cells(values, keep),
+                Column::NullableInteger(values, mask) => {
+                    retain_cells(values, keep);
+                    retain_cells(mask, keep);
+                }
+                Column::Unsigned(values) => retain_cells(values, keep),
+                Column::NullableUnsigned(values, mask) => {
+                    retain_cells(values, keep);
+                    retain_cells(mask, keep);
+                }
+                Column::Boolean(values) => retain_cells(values, keep),
+                Column::NullableBoolean(values, mask) => {
+                    retain_cells(values, keep);
+                    retain_cells(mask, keep);
+                }
             }
         }
         self
@@ -272,6 +414,7 @@ impl CellMetadata {
             }
         }
         Ok(GroupAssignments {
+            keys: names.iter().map(|&s| s.to_owned()).collect(),
             assignments,
             groups,
         })
@@ -291,6 +434,7 @@ pub struct Group {
 
 #[derive(Debug)]
 pub struct GroupAssignments {
+    pub(crate) keys: Vec<String>,
     assignments: Vec<u32>,
     groups: Vec<Group>,
 }
@@ -400,17 +544,22 @@ pub(crate) fn read_aligned(
         missing: Vec::new(),
         unmatched: Vec::new(),
     };
-    let mut seen = HashSet::new();
+    let mut unseen_ids = HashSet::new();
     let mut matched = vec![false; cells.len()];
-    for row in reader.records() {
-        let row = row.map_err(parse_error)?;
+    let mut row = csv::StringRecord::new();
+    while reader.read_record(&mut row).map_err(parse_error)? {
         let id = &row[barcode];
-        if id.is_empty() || !seen.insert(id.to_owned()) {
+        let position = cell_indices.get(id).copied();
+        let duplicate = match position {
+            Some(cell) => matched[cell],
+            None => !unseen_ids.insert(id.to_owned()),
+        };
+        if id.is_empty() || duplicate {
             return Err(Error::invalid(format!(
                 "empty or duplicate metadata barcode {id:?}"
             )));
         }
-        let Some(&cell) = cell_indices.get(id) else {
+        let Some(cell) = position else {
             report.unmatched.push(id.to_owned());
             continue;
         };

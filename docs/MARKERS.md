@@ -17,10 +17,20 @@ columns, pass a JSON array of labels to `--group` or `--reference` in the
 same order as `--group-by`. Rows with missing grouping keys are excluded.
 
 H5AD input uses the selected layer's provenance or a declared scale.
+`--feature-type` selects the assay before normalization, testing, and
+p-value correction. It defaults to `Gene Expression`.
 `--normalize` explicitly applies library-size normalization and natural
 log1p to raw counts. Unknown expression is rejected. For a declared
 other transformed scale, use `--fold-change none` to omit fold changes.
 See [statistics](STATISTICS.md) for formula and test details.
+
+Wilcoxon `--pvalue-method auto` selects an exact, permutation, or asymptotic
+test based on group sizes and the tied ranks. Use `--pvalue-method asymptotic`
+for comparison with the asymptotic Scanpy or Seurat result, and match their
+tie and continuity settings. `--permutations` controls the number of Monte
+Carlo draws, and `--seed` controls the reproducible random sequence.
+`--index-memory-mb` caps Wilcoxon gene-index entry storage in MiB
+(default 1024). The command scans consecutive gene blocks when needed.
 
 Each contrast corrects all defined p-values across its genes independently.
 The default correction is Benjamini-Hochberg. Bonferroni and unadjusted
@@ -39,7 +49,10 @@ direction is determined by the mean difference.
 
 `markers.tsv` includes gene identifiers, contrast, group sizes, means,
 detection fractions, fold change when available, test statistics, p-values,
-ranks, and statuses. `summary.json` records tested gene and selected marker
+ranks, and statuses. The `pvalue_method` column records the Wilcoxon method
+used for each defined test. `neg_log10_p` and `neg_log10_p_adjusted` retain
+tail resolution when the ordinary probabilities round to zero.
+`summary.json` records tested gene and selected marker
 counts and metadata matching. `pipeline_step.json` records the inputs, scale,
 normalization, configuration, and testing family. Each file is written
 atomically.

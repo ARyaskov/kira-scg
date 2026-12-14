@@ -15,6 +15,11 @@ kernel. No cell-by-gene expression matrix or full second sketch is allocated
 by the blocked kernel. The storage cost per active block is approximately
 `4 * n_hvg * sizeof(f64)` in addition to the output sketch.
 
+Score projection uses at most 8,192 cells per double-precision block and
+writes directly to the final row-major single-precision buffer. With
+`KIRA_STATS=1`, the pipeline reports QR, SVD and score projection separately.
+The independent SVD test includes 8,201 cells to exercise a partial block.
+
 ## Measured projection changes
 
 This comparison measures the original PCA optimization. Both binaries used

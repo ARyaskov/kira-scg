@@ -226,7 +226,7 @@ def test_independent_input(binary):
             subprocess.run(
                 [
                     binary, "qc", "--input", fixture, "--layer", layer, "--expression-scale",
-                    scale, "--min-genes", "0", "--min-cells", "0", "--max-mt", "1",
+                    scale, "--zero-library", "keep", "--min-genes", "0", "--min-cells", "0", "--max-mt", "1",
                     "--out", output.with_suffix(".json"), "--export-h5ad", output,
                 ],
                 check=True,

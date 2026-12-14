@@ -1,4 +1,4 @@
-use kira_scio::SoaCscMatrix;
+use crate::Matrix;
 
 use crate::error::{Error, Result};
 use crate::simd;
@@ -8,9 +8,9 @@ pub struct NormalizeConfig {
     pub scale_factor: f32,
 }
 
-/// Apply library-size scaling and log1p, replacing the matrix on success.
+/// Apply library-size scaling and log1p, replacing only the values on success.
 pub fn log_normalize_csc(
-    matrix: &mut SoaCscMatrix,
+    matrix: &mut Matrix,
     scale_factor: f32,
     threads_enabled: bool,
 ) -> Result<()> {
@@ -21,7 +21,7 @@ pub fn log_normalize_csc(
 }
 
 pub(crate) fn log_normalize_with_counts(
-    matrix: &mut SoaCscMatrix,
+    matrix: &mut Matrix,
     counts: Option<&[u64]>,
     scale_factor: f32,
     threads_enabled: bool,
@@ -33,16 +33,9 @@ pub(crate) fn log_normalize_with_counts(
     let col_ptr = matrix.col_ptr();
     let mut values = matrix.values().to_vec();
     normalize_values(&mut values, col_ptr, counts, scale_factor, threads_enabled);
-    let normalized = SoaCscMatrix::try_from_csc(
-        matrix.n_cells(),
-        matrix.n_genes(),
-        col_ptr.to_vec(),
-        matrix.row_idx().to_vec(),
-        values,
-    )
-    .map_err(|error| Error::invalid(format!("invalid normalized CSC: {error}")))?;
-    *matrix = normalized;
-    Ok(())
+    matrix
+        .replace_values(values)
+        .map_err(|error| Error::invalid(format!("invalid normalized CSC: {error}")))
 }
 
 fn normalize_values(
@@ -61,10 +54,21 @@ fn normalize_values(
     {
         use rayon::prelude::*;
         if threads_enabled {
-            build_column_views(values, col_ptr)
-                .into_par_iter()
-                .enumerate()
-                .for_each(|(cell, slice)| process(cell, slice));
+            let mut tail = values;
+            let mut blocks = Vec::new();
+            for first in (0..col_ptr.len() - 1).step_by(512) {
+                let end = (first + 512).min(col_ptr.len() - 1);
+                let (block, rest) = tail.split_at_mut((col_ptr[end] - col_ptr[first]) as usize);
+                blocks.push((first, end, block));
+                tail = rest;
+            }
+            blocks.into_par_iter().for_each(|(first, end, block)| {
+                let base = col_ptr[first] as usize;
+                for cell in first..end {
+                    let range = column_range(col_ptr, cell);
+                    process(cell, &mut block[range.start - base..range.end - base]);
+                }
+            });
             return;
         }
     }
@@ -105,18 +109,4 @@ fn process_column(slice: &mut [f32], counts: Option<&[u64]>, scale_factor: f32) 
         }
     }
     simd::log1p_inplace(slice);
-}
-
-/// Disjoint per-column mutable windows via repeated `split_at_mut`. Safe, no aliasing.
-#[cfg(feature = "threads")]
-fn build_column_views<'a>(mut values: &'a mut [f32], col_ptr: &[u64]) -> Vec<&'a mut [f32]> {
-    col_ptr
-        .windows(2)
-        .map(|offsets| {
-            let (column, rest) =
-                std::mem::take(&mut values).split_at_mut((offsets[1] - offsets[0]) as usize);
-            values = rest;
-            column
-        })
-        .collect()
 }

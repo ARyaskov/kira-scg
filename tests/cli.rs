@@ -135,6 +135,17 @@ fn matrix_market_canonicalizes_native_indices_and_preserves_exact_counts() {
     assert_eq!(dataset.matrix().row_idx(), [1, 0, 1]);
     assert_eq!(dataset.integer_counts().unwrap(), [9007199254740993, 1, 7]);
 
+    // A late out-of-order record must merge with an already finalized column.
+    write(
+        "integer",
+        7,
+        "2 1 2\n1 1 9\n2 1 4\n1 2 0\n2 3 8\n1 3 3\n2 1 1\n",
+    );
+    let dataset = load_10x_dir(&input).unwrap().dataset;
+    assert_eq!(dataset.matrix().col_ptr(), [0, 2, 2, 4]);
+    assert_eq!(dataset.matrix().row_idx(), [0, 1, 0, 1]);
+    assert_eq!(dataset.integer_counts().unwrap(), [9, 7, 3, 8]);
+
     write("real", 5, "2 3 0\n2 1 1.25\n1 1 0.5\n2 1 2.5\n2 2 -0.0\n");
     let dataset = load_10x_dir(&input).unwrap().dataset;
     assert_eq!(dataset.matrix().col_ptr(), [0, 2, 2, 2]);
@@ -446,6 +457,7 @@ fn qc_exports_categorical_metadata_and_rejects_reserved_columns() {
             .arg(&report)
             .arg("--export-h5ad")
             .arg(&output)
+            .args(["--metadata-conflicts", "error"])
             .arg("--metadata")
             .arg(&metadata)
             .output()

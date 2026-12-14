@@ -64,7 +64,16 @@ pub enum Command {
         normalize: bool,
         #[arg(long, default_value_t = 10000.0)]
         scale_factor: f32,
-        /// Defaults to legacy-dispersion when normalization is enabled.
+        #[arg(long, conflicts_with = "no_hvg")]
+        batch_key: Option<String>,
+        #[arg(long, value_enum, default_value = "replace")]
+        metadata_conflicts: crate::metadata::ConflictPolicy,
+        /// Keep an additional aligned AnnData layer by name.
+        #[arg(long, requires = "export_h5ad", value_delimiter = ',')]
+        keep_layer: Vec<String>,
+        #[command(flatten)]
+        advanced: Box<crate::qc::AdvancedQc>,
+        /// Defaults to scanpy-seurat when normalization is enabled.
         #[arg(long, value_enum)]
         hvg_mode: Option<HvgModeCli>,
         /// Run normalization without selecting highly variable genes.
@@ -89,6 +98,9 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct PseudobulkArgs {
+    /// Restrict normalization, tests and aggregation to one feature type.
+    #[arg(long, default_value = "Gene Expression")]
+    pub feature_type: String,
     #[arg(long)]
     pub input: PathBuf,
     #[command(flatten)]
@@ -101,10 +113,16 @@ pub struct PseudobulkArgs {
     pub min_cells: usize,
     #[arg(long, default_value = "sample_id")]
     pub sample_column: String,
+    /// Composite biological sample identity, e.g. donor_id,visit.
+    #[arg(long, value_delimiter = ',', conflicts_with = "sample_column")]
+    pub sample_key: Vec<String>,
     #[arg(long)]
     pub donor_column: Option<String>,
     #[arg(long)]
     pub condition_column: Option<String>,
+    /// Technical batch label to retain in the sample design.
+    #[arg(long)]
+    pub batch_column: Option<String>,
     /// Explicitly allow groups containing more than one biological sample.
     #[arg(long)]
     pub allow_mixed_samples: bool,
@@ -132,6 +150,9 @@ pub enum CountFormat {
 
 #[derive(Debug, Args)]
 pub struct MarkersArgs {
+    /// Restrict normalization, tests and aggregation to one feature type.
+    #[arg(long, default_value = "Gene Expression")]
+    pub feature_type: String,
     #[arg(long)]
     pub input: PathBuf,
     #[command(flatten)]
@@ -144,6 +165,15 @@ pub struct MarkersArgs {
     pub threads: Option<usize>,
     #[arg(long, value_enum, default_value = "wilcoxon")]
     pub method: Method,
+    #[arg(long, value_enum, default_value = "auto")]
+    pub pvalue_method: crate::de::PValueMethod,
+    #[arg(long, default_value_t = 9999)]
+    pub permutations: usize,
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+    /// Budget for the marker gene index, in MiB.
+    #[arg(long, default_value_t = 1024)]
+    pub index_memory_mb: usize,
     #[arg(long, value_enum)]
     pub contrast: Option<ContrastMode>,
     #[arg(long)]
@@ -204,6 +234,15 @@ pub struct GroupingArgs {
 
 #[derive(Debug, Args)]
 pub struct ExpressionArgs {
+    /// Use this AnnData var column for stable feature identifiers.
+    #[arg(long)]
+    pub gene_id_column: Option<String>,
+    /// Use this AnnData var column for gene symbols.
+    #[arg(long)]
+    pub gene_symbol_column: Option<String>,
+    /// Validate floating point raw counts before converting to integers.
+    #[arg(long)]
+    pub coerce_integral_counts: bool,
     /// AnnData matrix to read: X, counts, layers/<name>, or raw.
     #[arg(long)]
     pub layer: Option<String>,
@@ -255,6 +294,9 @@ impl ExpressionArgs {
         });
         Ok(crate::input::InputOptions {
             layer: self.layer.as_deref(),
+            gene_id_column: self.gene_id_column.as_deref(),
+            gene_symbol_column: self.gene_symbol_column.as_deref(),
+            coerce_integral_counts: self.coerce_integral_counts,
             expression_scale,
         })
     }
@@ -272,6 +314,9 @@ pub enum ExpressionScaleCli {
 
 #[derive(Debug, Args)]
 pub struct MetadataArgs {
+    /// Explicitly treat these integer identifiers as categories.
+    #[arg(long, value_delimiter = ',')]
+    pub categorical: Vec<String>,
     /// Cell annotations with a barcode column, in CSV or TSV format.
     #[arg(long)]
     pub metadata: Option<PathBuf>,
@@ -291,6 +336,7 @@ impl MetadataArgs {
         use crate::metadata::{ImportOptions, MatchPolicy};
 
         let Some(path) = &self.metadata else {
+            dataset.categorize_metadata(&self.categorical)?;
             return Ok(None);
         };
         let numeric: Vec<_> = self.metadata_numeric.iter().map(String::as_str).collect();
@@ -302,14 +348,18 @@ impl MetadataArgs {
             },
             numeric: &numeric,
         };
-        dataset.import_cell_metadata(path, &options).map(Some)
+        let report = dataset.import_cell_metadata(path, &options)?;
+        dataset.categorize_metadata(&self.categorical)?;
+        Ok(Some(report))
     }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum HvgModeCli {
-    #[value(alias = "scanpy")]
     LegacyDispersion,
+    #[value(alias = "scanpy")]
     ScanpySeurat,
+    #[value(name = "seurat-v3")]
+    SeuratV3,
     Kira,
 }

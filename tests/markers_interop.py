@@ -40,7 +40,7 @@ def main(binary):
                     binary, "markers", "--input", path, "--expression-scale", "log1p",
                     "--log-base", "2", "--group-by", "condition", "--group", "A",
                     "--reference", "B", "--method", method, "--out", output,
-                ],
+                ] + (["--pvalue-method", "asymptotic"] if method == "wilcoxon" else []),
                 check=True,
             )
             with (output / "markers.tsv").open(newline="") as table:

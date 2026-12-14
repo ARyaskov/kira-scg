@@ -31,17 +31,21 @@ def main(binary):
         scores = data.obsm["X_pca"]
         info = data.uns["pca"]
         assert loadings.shape == (4, 3) and scores.shape == (4, 3)
+        # The fourth gene ties at the HVG cutoff. Centering leaves rank three.
+        assert selected.sum() == 4
         assert not loadings[~selected].any()
 
         matrix = data.X.toarray().astype(np.float64)[:, selected]
         matrix -= matrix.mean(axis=0)
         _, singular_values, vectors = np.linalg.svd(matrix, full_matrices=False)
+        assert singular_values[3] < 1e-10
+        singular_values = singular_values[:3]
         np.testing.assert_allclose(info["variance"], singular_values**2 / 3, rtol=1e-6)
         np.testing.assert_allclose(
             info["variance_ratio"], singular_values**2 / np.sum(matrix**2), rtol=1e-6
         )
         np.testing.assert_allclose(
-            np.abs(vectors @ loadings[selected]), np.eye(3), atol=2e-6
+            np.abs(vectors[:3] @ loadings[selected]), np.eye(3), atol=2e-6
         )
         np.testing.assert_allclose(scores, matrix @ loadings[selected], atol=2e-6)
         pca = json.loads(report.read_text())["pca"]
@@ -55,7 +59,7 @@ def test_truncated_blocked_projection(binary):
         root = Path(directory)
         fixture = root / "mex"
         fixture.mkdir()
-        cells, genes, components = 180, 36, 8
+        cells, genes, components = 8201, 36, 8
         counts = np.zeros((cells, genes), dtype=np.int64)
         for cell in range(cells):
             block = (cell % 9) * 4

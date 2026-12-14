@@ -101,6 +101,9 @@ pub struct MatrixMarketSummary {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InputOptions<'a> {
     pub layer: Option<&'a str>,
+    pub gene_id_column: Option<&'a str>,
+    pub gene_symbol_column: Option<&'a str>,
+    pub coerce_integral_counts: bool,
     pub expression_scale: Option<ExpressionScale>,
 }
 
@@ -122,9 +125,14 @@ pub fn load_with_options(path: &Path, options: InputOptions<'_>) -> Result<Datas
             path: path.to_path_buf(),
         });
     }
-    if options.layer.is_some() || options.expression_scale.is_some() {
+    if options.layer.is_some()
+        || options.expression_scale.is_some()
+        || options.gene_id_column.is_some()
+        || options.gene_symbol_column.is_some()
+        || options.coerce_integral_counts
+    {
         return Err(Error::invalid(
-            "layer and expression scale options require AnnData H5AD input",
+            "layer and expression scale options require AnnData H5AD input, as do column overrides and count coercion",
         ));
     }
     if path.is_file() {
@@ -149,7 +157,7 @@ fn open_maybe_gz(path: &Path) -> Result<impl BufRead + use<>> {
     } else {
         Box::new(file)
     };
-    Ok(BufReader::new(reader))
+    Ok(BufReader::with_capacity(256 * 1024, reader))
 }
 
 fn matches_mex_prefix(path: &Path, prefix: Option<&str>, base: &str) -> bool {
@@ -307,19 +315,29 @@ fn read_matrix_market_entries<T: std::str::FromStr + Copy + Default + PartialEq>
     valid_value: impl Fn(T) -> bool,
     combine: impl Fn(&[(u32, T)]) -> Result<T>,
 ) -> Result<CscBuffers<T>> {
-    let mut columns: Vec<Vec<_>> = (0..header.reported_cols).map(|_| Vec::new()).collect();
+    // Stream sorted cell columns directly into the final CSC buffers. On a
+    // backwards column jump recover the original entries before coalescing.
+    let mut columns: Option<Vec<Vec<(u32, T)>>> = None;
+    let mut sorted = CscBuffers {
+        col_ptr: vec![0],
+        row_idx: Vec::new(),
+        values: Vec::new(),
+    };
+    let mut current = 0;
     let mut records = 0;
-    let mut buffer = String::new();
+    let mut buffer = Vec::with_capacity(128);
     loop {
         buffer.clear();
         if reader
-            .read_line(&mut buffer)
+            .read_until(b'\n', &mut buffer)
             .map_err(|error| Error::io(path, error))?
             == 0
         {
             break;
         }
-        let line = buffer.trim();
+        let line = std::str::from_utf8(&buffer)
+            .map_err(|error| Error::utf8(path, error))?
+            .trim_ascii();
         if line.is_empty() || line.starts_with('%') {
             continue;
         }
@@ -328,7 +346,7 @@ fn read_matrix_market_entries<T: std::str::FromStr + Copy + Default + PartialEq>
         }
         records += 1;
         let invalid = || Error::mtx(path, format!("invalid coordinate record {records}"));
-        let mut fields = line.split_whitespace();
+        let mut fields = line.split_ascii_whitespace();
         let row = fields
             .next()
             .and_then(|text| text.parse::<u32>().ok())
@@ -346,7 +364,40 @@ fn read_matrix_market_entries<T: std::str::FromStr + Copy + Default + PartialEq>
         if fields.next().is_some() {
             return Err(invalid());
         }
-        columns[col].push((row, value));
+        if !valid_value(value) {
+            return Err(Error::invalid(
+                "CSC expression must be finite and non-negative",
+            ));
+        }
+        if columns.is_none() && col < current {
+            let mut buckets = vec![Vec::new(); header.reported_cols];
+            sorted.col_ptr.push(sorted.values.len() as u64);
+            for (bucket, bounds) in buckets.iter_mut().zip(sorted.col_ptr.windows(2)) {
+                let range = bounds[0] as usize..bounds[1] as usize;
+                bucket.extend(
+                    sorted.row_idx[range.clone()]
+                        .iter()
+                        .copied()
+                        .zip(sorted.values[range].iter().copied()),
+                );
+            }
+            sorted = CscBuffers {
+                col_ptr: Vec::new(),
+                row_idx: Vec::new(),
+                values: Vec::new(),
+            };
+            columns = Some(buckets);
+        }
+        if let Some(unordered) = &mut columns {
+            unordered[col].push((row, value));
+        } else {
+            if col != current {
+                sorted.col_ptr.resize(col + 1, sorted.values.len() as u64);
+                current = col;
+            }
+            sorted.row_idx.push(row);
+            sorted.values.push(value);
+        }
     }
     if records != header.reported_nnz {
         return Err(Error::mtx(
@@ -358,16 +409,18 @@ fn read_matrix_market_entries<T: std::str::FromStr + Copy + Default + PartialEq>
         ));
     }
 
+    let Some(columns) = columns else {
+        sorted
+            .col_ptr
+            .resize(header.reported_cols + 1, sorted.values.len() as u64);
+        sorted.compact_columns(combine)?;
+        return Ok(sorted);
+    };
     let mut col_ptr = Vec::with_capacity(header.reported_cols + 1);
     let mut row_idx = Vec::with_capacity(records);
     let mut values = Vec::with_capacity(records);
     col_ptr.push(0);
     for mut column in columns {
-        if column.iter().any(|&(_, value)| !valid_value(value)) {
-            return Err(Error::invalid(
-                "CSC expression must be finite and non-negative",
-            ));
-        }
         canonical_column(&mut column, &combine, |row, value| {
             row_idx.push(row);
             values.push(value);

@@ -27,6 +27,14 @@ axis. Groups report their size and can be checked against a minimum cell count.
 
 Filtering subsets every metadata column in cell order. H5AD export preserves
 categorical dictionaries and missing codes. Duplicate column names are
-rejected on import. H5AD export rejects imported columns named `_index`,
-`n_counts`, `n_genes`, `pct_mt`, `total_counts`, `n_genes_by_counts`, or
-`pct_counts_mt` to preserve the meaning of generated QC annotations.
+rejected on import. The CLI replaces conflicting
+annotations with its computed values by default. Use
+`--metadata-conflicts rename` to preserve them under unique `input_` names
+or `--metadata-conflicts error` for strict validation. The library function
+`export_h5ad` defaults to strict validation.
+
+H5AD integer, unsigned integer and boolean annotations retain their types
+and nullable masks. Strings are dictionary encoded. Use
+`--categorical sample_id,batch` to treat integral or boolean values as
+category labels for grouping. Missing values stay missing. Floating-point
+labels must be integral with magnitude below 2^53.

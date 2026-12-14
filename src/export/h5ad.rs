@@ -5,7 +5,7 @@ use hdf5::types::VarLenUnicode;
 
 use crate::error::{Error, Result};
 use crate::hvg::HVGResult;
-use crate::metadata::Column;
+use crate::metadata::{CellMetadata, Column, ConflictPolicy};
 use crate::output::write_atomic;
 use crate::pca::PCAResult;
 use crate::pipeline::{QcResult, QcSummary};
@@ -24,14 +24,81 @@ const OBS_QC_COLUMNS: &[&str] = &[
 
 /// Write a Scanpy-compatible `.h5ad`. Overwrites any existing file at `path`.
 pub fn export_h5ad(path: &Path, result: &QcResult) -> Result<()> {
+    export_h5ad_with_policy(path, result, ConflictPolicy::Error)
+}
+
+pub fn export_h5ad_with_policy(
+    path: &Path,
+    result: &QcResult,
+    policy: ConflictPolicy,
+) -> Result<()> {
+    export_with_layers(path, result, policy, &[])
+}
+
+pub fn export_with_layers(
+    path: &Path,
+    result: &QcResult,
+    policy: ConflictPolicy,
+    layers: &[(String, Dataset)],
+) -> Result<()> {
     validate_result(result)?;
     let dataset = &result.dataset;
     write_atomic(path, |temporary| {
         let file = hdf5::File::create(temporary).map_err(|error| Error::hdf5("open", error))?;
         write_root_attrs(&file, dataset.n_cells(), dataset.n_genes())?;
         write_matrices(&file, result)?;
-        write_obs(&file, dataset, &result.cell_qc)?;
-        write_var(&file, dataset, &result.gene_qc, result.hvg.as_ref())?;
+        for (name, extra) in layers {
+            if extra
+                .cells()
+                .iter()
+                .map(|c| &c.id)
+                .ne(dataset.cells().iter().map(|c| &c.id))
+                || extra
+                    .genes()
+                    .iter()
+                    .map(|g| &g.id)
+                    .ne(dataset.genes().iter().map(|g| &g.id))
+            {
+                return Err(Error::invalid("extra layer axes differ from QC output"));
+            }
+            if !file.link_exists("layers") {
+                let group = file
+                    .create_group("layers")
+                    .map_err(|e| Error::hdf5("layers", e))?;
+                set_encoding(&group, "dict", "0.1.0")?;
+            }
+            if name.is_empty()
+                || name.contains('/')
+                || matches!(name.as_str(), "." | "..")
+                || file.link_exists(&format!("layers/{name}"))
+            {
+                return Err(Error::invalid("invalid or duplicate output layer name"));
+            }
+            let group = file
+                .create_group(&format!("layers/{name}"))
+                .map_err(|e| Error::hdf5("layer", e))?;
+            let m = extra.matrix();
+            let shape = [extra.n_cells() as i64, extra.n_genes() as i64];
+            let idx = m
+                .row_idx()
+                .iter()
+                .map(|&v| i32::try_from(v).map_err(|_| Error::invalid("layer index overflow")))
+                .collect::<Result<Vec<_>>>()?;
+            let ptr = m.col_ptr().iter().map(|&v| v as i64).collect::<Vec<_>>();
+            if let Some(values) = extra.integer_expression() {
+                write_csr(&group, shape, &idx, &ptr, values)?;
+            } else {
+                write_csr(&group, shape, &idx, &ptr, m.values())?;
+            }
+        }
+        write_obs(
+            &file,
+            dataset,
+            &result.cell_qc,
+            policy,
+            result.summary.advanced.as_ref(),
+        )?;
+        write_var(&file, dataset, &result.gene_qc, result.hvg.as_ref(), policy)?;
         write_uns(&file, &result.summary, dataset)?;
         if let Some(pca) = &result.pca {
             write_pca(&file, dataset, pca)?;
@@ -142,14 +209,55 @@ pub fn export_pseudobulk_h5ad(path: &Path, genes: &[Gene], result: &Pseudobulk) 
             let strings = checked_strings(values.iter().map(String::as_str))?;
             write_string_vec(&obs, name, &strings)?;
         }
-        let columns = checked_strings([
+        let mut names = vec![
             "library_size",
             "n_cells",
             "group_labels",
             "sample_ids",
             "donor",
             "condition",
-        ])?;
+        ];
+        let ids = checked_strings(result.samples.iter().map(|s| {
+            if s.sample_ids.len() == 1 {
+                s.sample_ids[0].as_str()
+            } else {
+                ""
+            }
+        }))?;
+        write_string_vec(&obs, "sample_id", &ids)?;
+        names.push("sample_id");
+        let donors = checked_strings(
+            result
+                .samples
+                .iter()
+                .map(|s| s.donor.as_deref().unwrap_or("")),
+        )?;
+        write_string_vec(&obs, "donor_id", &donors)?;
+        names.push("donor_id");
+        let batches = checked_strings(
+            result
+                .samples
+                .iter()
+                .map(|s| s.batch.as_deref().unwrap_or("")),
+        )?;
+        write_string_vec(&obs, "batch", &batches)?;
+        names.push("batch");
+        let pooled = result
+            .samples
+            .iter()
+            .map(|s| s.sample_ids.len() > 1)
+            .collect::<Vec<_>>();
+        write_dataset(&obs, "pooled", &pooled)?;
+        names.push("pooled");
+        for (i, key) in result.group_keys.iter().enumerate() {
+            if names.contains(&key.as_str()) || key == "_index" {
+                continue;
+            }
+            let labels = checked_strings(result.samples.iter().map(|s| s.labels[i].as_str()))?;
+            write_string_vec(&obs, key, &labels)?;
+            names.push(key);
+        }
+        let columns = checked_strings(names)?;
         write_group_attr_strings(&obs, "column-order", &columns)?;
 
         let var = file
@@ -182,13 +290,6 @@ fn write_expression_scale(group: &hdf5::Group, scale: ExpressionScale) -> Result
 
 fn validate_result(result: &QcResult) -> Result<()> {
     let dataset = &result.dataset;
-    for (name, _) in dataset.cell_metadata().columns() {
-        if name == "_index" || OBS_QC_COLUMNS.contains(&name) {
-            return Err(Error::invalid(format!(
-                "cell metadata column {name} conflicts with H5AD export"
-            )));
-        }
-    }
     let cells = dataset.n_cells();
     let genes = dataset.n_genes();
     let qc = &result.cell_qc;
@@ -233,6 +334,15 @@ fn validate_result(result: &QcResult) -> Result<()> {
         )?;
         if let Some(scores) = &hvg.zscores {
             check_lengths(genes, [("HVG dispersion scores", scores.len())])?;
+        }
+        if let Some(values) = &hvg.variances_norm {
+            check_lengths(genes, [("HVG variance scores", values.len())])?;
+        }
+        if let Some(values) = &hvg.highly_variable_nbatches {
+            check_lengths(genes, [("HVG batch counts", values.len())])?;
+        }
+        if let Some(values) = &hvg.batch_rank {
+            check_lengths(genes, [("HVG batch ranks", values.len())])?;
         }
         if let Some(residuals) = &hvg.residuals {
             check_lengths(genes, [("HVG residuals", residuals.len())])?;
@@ -353,7 +463,13 @@ fn write_csr<T: hdf5::H5Type>(
     Ok(())
 }
 
-fn write_obs(file: &hdf5::File, dataset: &Dataset, cell_qc: &CellQC) -> Result<()> {
+fn write_obs(
+    file: &hdf5::File,
+    dataset: &Dataset,
+    cell_qc: &CellQC,
+    policy: ConflictPolicy,
+    advanced: Option<&crate::qc::AdvancedReport>,
+) -> Result<()> {
     let obs = file
         .create_group("obs")
         .map_err(|e| Error::hdf5("obs/group", e))?;
@@ -373,31 +489,81 @@ fn write_obs(file: &hdf5::File, dataset: &Dataset, cell_qc: &CellQC) -> Result<(
         .map(|fraction| fraction * 100.0)
         .collect();
     write_dataset(&obs, "pct_counts_mt", &mt_percentage)?;
+    let mut names = Vec::new();
+    if let Some(report) = advanced {
+        for set in &report.gene_sets {
+            let total = format!("total_counts_{}", set.name);
+            let pct = format!("pct_counts_{}", set.name);
+            write_dataset(&obs, &total, &set.final_counts)?;
+            let values: Vec<_> = set.final_fractions.iter().map(|v| v * 100.0).collect();
+            write_dataset(&obs, &pct, &values)?;
+            names.extend([total, pct]);
+        }
+    }
     let mut columns = OBS_QC_COLUMNS.to_vec();
-    for (name, column) in dataset.cell_metadata().columns() {
-        columns.push(name);
+    columns.extend(names.iter().map(String::as_str));
+    finish_frame(&obs, dataset.cell_metadata(), &columns, policy)
+}
+
+fn finish_frame(
+    group: &hdf5::Group,
+    metadata: &CellMetadata,
+    generated: &[&str],
+    policy: ConflictPolicy,
+) -> Result<()> {
+    let mut columns: Vec<String> = generated.iter().map(|name| name.to_string()).collect();
+    for (source, column) in metadata.columns() {
+        let mut name = source.to_owned();
+        if source == "_index" || generated.contains(&source) {
+            match policy {
+                ConflictPolicy::Error => {
+                    return Err(Error::invalid(format!(
+                        "metadata column {source} conflicts with H5AD export"
+                    )));
+                }
+                ConflictPolicy::Replace => continue,
+                ConflictPolicy::Rename => {
+                    name = format!("input_{source}");
+                    while metadata.column(&name).is_some() || columns.contains(&name) {
+                        name.insert_str(0, "input_");
+                    }
+                }
+            }
+        }
         match column {
             Column::Categorical(values) => {
-                let group = obs
-                    .create_group(name)
-                    .map_err(|e| Error::hdf5("obs categorical", e))?;
-                set_encoding(&group, "categorical", "0.2.0")?;
-                group
+                let category = group
+                    .create_group(name.as_str())
+                    .map_err(|e| Error::hdf5("categorical", e))?;
+                set_encoding(&category, "categorical", "0.2.0")?;
+                category
                     .new_attr::<bool>()
                     .create("ordered")
                     .and_then(|attr| attr.write_scalar(&values.ordered()))
-                    .map_err(|e| Error::hdf5("obs categorical", e))?;
-                write_dataset(&group, "codes", values.codes())?;
+                    .map_err(|e| Error::hdf5("categorical", e))?;
+                write_dataset(&category, "codes", values.codes())?;
                 let categories = checked_strings(values.categories().iter().map(String::as_str))?;
-                write_string_vec(&group, "categories", &categories)?;
+                write_string_vec(&category, "categories", &categories)?;
             }
-            Column::Numeric(values) => write_dataset(&obs, name, values)?,
+            Column::NullableInteger(values, mask) => {
+                write_nullable(group, &name, "nullable-integer", values, mask)?
+            }
+            Column::NullableUnsigned(values, mask) => {
+                write_nullable(group, &name, "nullable-integer", values, mask)?
+            }
+            Column::NullableBoolean(values, mask) => {
+                write_nullable(group, &name, "nullable-boolean", values, mask)?
+            }
+            Column::Numeric(values) => write_dataset(group, &name, values)?,
+            Column::Integer(values) => write_dataset(group, &name, values)?,
+            Column::Unsigned(values) => write_dataset(group, &name, values)?,
+            Column::Boolean(values) => write_dataset(group, &name, values)?,
         }
+        columns.push(name);
     }
-    let obs_columns = checked_strings(columns)?;
-    write_group_attr_strings(&obs, "column-order", &obs_columns)?;
-    set_encoding(&obs, "dataframe", "0.2.0")?;
-    Ok(())
+    let names = checked_strings(columns.iter().map(String::as_str))?;
+    write_group_attr_strings(group, "column-order", &names)?;
+    set_encoding(group, "dataframe", "0.2.0")
 }
 
 fn write_var(
@@ -405,6 +571,7 @@ fn write_var(
     dataset: &Dataset,
     gene_qc: &GeneQC,
     hvg: Option<&HVGResult>,
+    policy: ConflictPolicy,
 ) -> Result<()> {
     let var = file
         .create_group("var")
@@ -416,7 +583,32 @@ fn write_var(
     let mut columns = vec!["gene_name", "feature_type", "mt", "n_cells_by_counts"];
     if let Some(hvg) = hvg {
         write_dataset(&var, "highly_variable", &hvg.highly_variable)?;
-        write_dataset(&var, "highly_variable_rank", &hvg.highly_variable_rank)?;
+        if let Some(median) = &hvg.batch_rank {
+            write_dataset(&var, "highly_variable_rank", median)?;
+            write_dataset(&var, "kira_hvg_rank", &hvg.highly_variable_rank)?;
+            columns.push("kira_hvg_rank");
+        } else {
+            write_dataset(&var, "highly_variable_rank", &hvg.highly_variable_rank)?;
+        }
+        if let Some(values) = &hvg.highly_variable_nbatches {
+            write_dataset(&var, "highly_variable_nbatches", values)?;
+            columns.push("highly_variable_nbatches");
+        }
+        if let Some(values) = &hvg.variances_norm {
+            write_dataset(&var, "variances_norm", values)?;
+            columns.push("variances_norm");
+        }
+        if let Some(values) = &hvg.residuals {
+            write_dataset(
+                &var,
+                "kira_hvg_residual",
+                &values
+                    .iter()
+                    .map(|&r| if r.is_finite() { r } else { f32::NAN })
+                    .collect::<Vec<_>>(),
+            )?;
+            columns.push("kira_hvg_residual");
+        }
         write_dataset(&var, "means", &hvg.means)?;
         write_dataset(&var, "variances", &hvg.variances)?;
         write_dataset(&var, "dispersions", &hvg.dispersions)?;
@@ -432,9 +624,7 @@ fn write_var(
             columns.push("dispersions_norm");
         }
     }
-    let var_columns = checked_strings(columns)?;
-    write_group_attr_strings(&var, "column-order", &var_columns)?;
-    set_encoding(&var, "dataframe", "0.2.0")
+    finish_frame(&var, dataset.feature_metadata(), &columns, policy)
 }
 
 fn write_gene_columns(var: &hdf5::Group, genes: &[Gene]) -> Result<()> {
@@ -512,6 +702,14 @@ fn write_uns(file: &hdf5::File, summary: &QcSummary, dataset: &Dataset) -> Resul
     set_encoding(&ks, "dict", "0.1.0")?;
 
     write_expression_scale(&ks, dataset.expression().scale)?;
+    write_dataset_scalar(&ks, "feature_index_is_id", true)?;
+    if let Some(input) = &summary.input_expression {
+        write_string_dataset_scalar(
+            &ks,
+            "input_expression",
+            &serde_json::to_string(input).map_err(|e| Error::invalid(e.to_string()))?,
+        )?;
+    }
     write_string_dataset_scalar(&ks, "tool_version", summary.tool_version)?;
     write_dataset_scalar(&ks, "threads", summary.threads as u64)?;
     let qc = ks
@@ -552,6 +750,19 @@ fn write_uns(file: &hdf5::File, summary: &QcSummary, dataset: &Dataset) -> Resul
     }
 
     if let Some(hvg) = &summary.hvg {
+        let standard = uns
+            .create_group("hvg")
+            .map_err(|e| Error::hdf5("uns/hvg", e))?;
+        set_encoding(&standard, "dict", "0.1.0")?;
+        let flavor = match hvg.mode.as_str() {
+            "seurat-v3" => "seurat_v3",
+            "scanpy-seurat" => "seurat",
+            mode => mode,
+        };
+        write_string_dataset_scalar(&standard, "flavor", flavor)?;
+        if let Some(key) = &summary.batch_key {
+            write_string_dataset_scalar(&standard, "batch_key", key)?;
+        }
         let g = ks
             .create_group("hvg")
             .map_err(|e| Error::hdf5("uns/hvg", e))?;
@@ -577,6 +788,21 @@ fn write_uns(file: &hdf5::File, summary: &QcSummary, dataset: &Dataset) -> Resul
 }
 
 // ---------- helpers ----------
+
+fn write_nullable<T: hdf5::H5Type>(
+    group: &hdf5::Group,
+    name: &str,
+    encoding: &str,
+    values: &[T],
+    mask: &[bool],
+) -> Result<()> {
+    let column = group
+        .create_group(name)
+        .map_err(|e| Error::hdf5("nullable column", e))?;
+    set_encoding(&column, encoding, "0.1.0")?;
+    write_dataset(&column, "values", values)?;
+    write_dataset(&column, "mask", mask)
+}
 
 fn write_dataset<T: hdf5::H5Type>(group: &hdf5::Group, name: &str, values: &[T]) -> Result<()> {
     let ds = group

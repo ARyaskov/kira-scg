@@ -33,6 +33,44 @@ the CLI outputs for equivalence checks. On Windows, the timing runner records
 wall time and leaves unsupported resource measurements null. Use fresh
 output directories for benchmark runs.
 
+## Many groups and variable sample depths
+
+```bash
+python3 scripts/benchmark.py generate --out target/many-groups \
+  --genes 30000 --cells 10000 --groups 100 --samples 20 \
+  --entries-per-cell 100 --depth-factors 1 2 5 10
+python3 scripts/benchmark.py run --input target/many-groups --workload welch \
+  --out target/welch-100
+for budget in 1 1024; do
+  python3 scripts/benchmark.py run --input target/many-groups --workload wilcoxon \
+    --out "target/wilcoxon-$budget" --pvalue-method asymptotic --index-memory-mb "$budget"
+done
+cmp target/wilcoxon-{1,1024}/run-1/markers.tsv
+```
+
+One local release run on macOS arm64, four requested threads, top 20 per
+group, one million nonzero entries and three million gene contrasts gave
+the following observations. The two Wilcoxon tables were byte-identical.
+
+| Method | Index budget, MiB | Wall seconds | Peak RSS, KiB |
+| --- | ---: | ---: | ---: |
+| Welch | N/A | 1.983 | 95,184 |
+| Asymptotic Wilcoxon | 1024 | 0.323 | 72,464 |
+| Asymptotic Wilcoxon | 1 | 0.297 | 65,760 |
+
+These single observations include startup and I/O. They do not quantify
+a speedup. The budget applies only to gene index entries. Correction uses
+one log probability per gene and contrast. Welch accumulates statistics
+directly from CSC and currently runs the accumulation sequentially.
+Adaptive Wilcoxon can require thousands of permutations per rare gene
+and contrast. Measure that mode separately for inference workloads.
+
+For larger hosts, vary the group count to 500 and set 30,000 genes with
+100,000 cells and 1,000 entries per cell, or one million cells and 500 to
+2,000 entries per cell. Check disk and RAM capacity first. These larger
+profiles were not run for this revision. Results for earlier revisions
+below are historical baselines.
+
 ## Public inputs
 
 Use the filtered counts archives and keep downloads outside Git. For PBMC MEX
@@ -211,8 +249,8 @@ tools may assign different p-values to those genes.
 
 With kira-scio 0.3.0, the four sparse projections in the million-cell PCA
 workload accounted for 359-366 ms of the PCA phase. Input loading
-took 773-786 ms. Measure QR, SVD, score multiplication, and
-result materialization separately to localize the rest of the PCA phase.
+took 773-786 ms. The current CLI separately times QR, SVD and score
+projection with `KIRA_STATS=1`. Re-measure these stages on the target host.
 
 Million-cell pseudobulk aggregation took 22 ms in both migration runs.
 For a larger number of marker contrasts, measure the correction and ranking

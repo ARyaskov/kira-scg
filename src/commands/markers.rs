@@ -4,7 +4,9 @@ use std::path::Path;
 use serde::Serialize;
 
 use kira_scg::cli::{ContrastMode, FoldChangeMode, MarkersArgs};
-use kira_scg::de::{Contrasts, EffectConfig, FoldChange, TestStatus};
+use kira_scg::de::{
+    Contrasts, EffectConfig, FoldChange, PValueMethod, RankPValueOptions, TestStatus,
+};
 use kira_scg::input::load_with_options;
 use kira_scg::markers::{MarkerConfig, MarkerResults, discover};
 use kira_scg::metadata::GroupAssignments;
@@ -20,6 +22,7 @@ pub fn run(args: MarkersArgs) -> Result<()> {
 
 fn run_in_pool(args: MarkersArgs) -> Result<()> {
     let mut loaded = load_with_options(&args.input, args.expression.options()?)?;
+    loaded.dataset = loaded.dataset.select_feature_type(&args.feature_type)?;
     let metadata_match = args.grouping.metadata_args.import(&mut loaded.dataset)?;
     let keys: Vec<_> = args.grouping.group_by.iter().map(String::as_str).collect();
     let assignments = loaded
@@ -43,7 +46,9 @@ fn run_in_pool(args: MarkersArgs) -> Result<()> {
         let config = NormalizeConfig {
             scale_factor: args.scale_factor.unwrap_or(10_000.0),
         };
-        run_normalization(&mut loaded.dataset, config, args.threads != Some(1))?
+        let summary = run_normalization(&mut loaded.dataset, config, args.threads != Some(1))?;
+        loaded.dataset.discard_integer_counts();
+        summary
     } else {
         None
     };
@@ -57,6 +62,12 @@ fn run_in_pool(args: MarkersArgs) -> Result<()> {
         alternative: args.alternative,
         tie_correction: !args.no_tie_correction,
         continuity_correction: args.continuity_correction,
+        p_value: RankPValueOptions {
+            method: args.pvalue_method,
+            permutations: args.permutations,
+            seed: args.seed,
+        },
+        index_memory_mb: args.index_memory_mb,
         fold_change: default_effect.map(|(convention, pseudocount)| EffectConfig {
             convention,
             pseudocount: args.pseudocount.unwrap_or(pseudocount),
@@ -105,6 +116,7 @@ fn run_in_pool(args: MarkersArgs) -> Result<()> {
             "tool_version": env!("CARGO_PKG_VERSION"),
             "input": loaded.summary,
             "group_by": keys,
+            "feature_type": args.feature_type,
             "external_metadata": args.grouping.metadata_args.metadata,
             "source_expression": source_expression,
             "expression": loaded.dataset.expression(),
@@ -173,6 +185,9 @@ const HEADER: &[&str] = &[
     "auroc",
     "p_value",
     "p_adjusted",
+    "neg_log10_p",
+    "neg_log10_p_adjusted",
+    "pvalue_method",
     "rank",
     "status",
 ];
@@ -196,6 +211,9 @@ struct Row<'a> {
     auroc: Option<f64>,
     p_value: Option<f64>,
     p_adjusted: Option<f64>,
+    neg_log10_p: Option<f64>,
+    neg_log10_p_adjusted: Option<f64>,
+    pvalue_method: Option<PValueMethod>,
     rank: usize,
     status: TestStatus,
 }
@@ -245,6 +263,9 @@ fn write_table(
                         auroc: marker.auroc,
                         p_value: marker.p_value,
                         p_adjusted: marker.p_adjusted,
+                        neg_log10_p: marker.log_p_value.map(negative_log10),
+                        neg_log10_p_adjusted: marker.log_p_adjusted.map(negative_log10),
+                        pvalue_method: marker.p_value_method,
                         rank: index + 1,
                         status: marker.status,
                     })
@@ -257,4 +278,8 @@ fn write_table(
             .sync_all()
             .map_err(|error| Error::io(path, error))
     })
+}
+
+fn negative_log10(log_probability: f64) -> f64 {
+    -log_probability / std::f64::consts::LN_10
 }

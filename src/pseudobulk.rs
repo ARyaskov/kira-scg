@@ -15,6 +15,7 @@ pub struct PseudobulkConfig {
     pub sample_column: String,
     pub donor_column: Option<String>,
     pub condition_column: Option<String>,
+    pub batch_column: Option<String>,
     pub allow_mixed_samples: bool,
 }
 
@@ -25,6 +26,7 @@ impl Default for PseudobulkConfig {
             sample_column: "sample_id".to_owned(),
             donor_column: None,
             condition_column: None,
+            batch_column: None,
             allow_mixed_samples: false,
         }
     }
@@ -39,6 +41,9 @@ pub struct PseudobulkSample {
     pub sample_ids: Vec<String>,
     pub donor: Option<String>,
     pub condition: Option<String>,
+    /// Present only if all contributing cells share one complete batch label.
+    pub batch: Option<String>,
+    pub mixed_or_missing_batch: bool,
     /// Nonzero (gene index, exact count) pairs in increasing gene order.
     #[serde(skip)]
     pub counts: Vec<(usize, u64)>,
@@ -46,6 +51,7 @@ pub struct PseudobulkSample {
 
 #[derive(Debug, Serialize)]
 pub struct Pseudobulk {
+    pub group_keys: Vec<String>,
     pub n_genes: usize,
     pub unassigned_cells: usize,
     pub excluded_small_groups: usize,
@@ -83,6 +89,7 @@ pub fn aggregate(
     let donor = optional_categorical(dataset, config.donor_column.as_deref(), "donor_id")?;
     let condition = optional_categorical(dataset, config.condition_column.as_deref(), "condition")?;
 
+    let batch = optional_categorical(dataset, config.batch_column.as_deref(), "batch")?;
     let eligible = groups
         .groups()
         .iter()
@@ -103,6 +110,7 @@ pub fn aggregate(
                 .then(|| SampleAccumulator::new(dataset.n_genes(), dense))
         })
         .collect();
+    let mut identities = HashMap::new();
     let mut unassigned_cells = 0;
     for (cell, assignment) in groups.iter().enumerate() {
         let Some(group) = assignment else {
@@ -139,6 +147,19 @@ pub fn aggregate(
             "condition",
             &groups.groups()[group].labels,
         )?;
+        if let Some(column) = batch {
+            let code = code_at(column, cell);
+            acc.mixed_or_missing_batch |=
+                code.is_none() || (acc.batch.is_some() && acc.batch != code);
+            acc.batch = code;
+        }
+        let identity = (acc.donor, acc.condition);
+        if *identities.entry(sample_id).or_insert(identity) != identity {
+            return Err(Error::invalid(format!(
+                "inconsistent donor or condition across groups for sample {}",
+                sample.categories()[sample_id]
+            )));
+        }
         for (gene, position) in cell_entries(dataset.matrix(), cell) {
             let entry = acc.counts.entry(gene);
             *entry = entry.checked_add(counts[position]).ok_or_else(|| {
@@ -175,10 +196,16 @@ pub fn aggregate(
             condition: condition
                 .zip(acc.condition)
                 .map(|(col, code)| col.categories()[code].clone()),
+            batch: batch
+                .zip(acc.batch)
+                .filter(|_| !acc.mixed_or_missing_batch)
+                .map(|(col, code)| col.categories()[code].clone()),
+            mixed_or_missing_batch: acc.mixed_or_missing_batch,
             counts,
         });
     }
     Ok(Pseudobulk {
+        group_keys: groups.keys.clone(),
         n_genes: dataset.n_genes(),
         samples,
         unassigned_cells,
@@ -228,6 +255,8 @@ struct SampleAccumulator {
     sample_ids: BTreeSet<usize>,
     donor: Option<usize>,
     condition: Option<usize>,
+    batch: Option<usize>,
+    mixed_or_missing_batch: bool,
 }
 
 impl SampleAccumulator {
@@ -241,6 +270,8 @@ impl SampleAccumulator {
             sample_ids: BTreeSet::new(),
             donor: None,
             condition: None,
+            batch: None,
+            mixed_or_missing_batch: false,
         }
     }
 }
@@ -288,4 +319,44 @@ fn assign_annotation(
     }
     *saved = value;
     Ok(())
+}
+
+/// Counts refer to distinct annotated donors (sample IDs when no donor is supplied).
+/// Pooled output columns cannot be used as independent biological replicates.
+#[derive(Debug, Serialize)]
+pub struct Replicates {
+    pub cell_type: Option<String>,
+    pub condition: Option<String>,
+    pub distinct_units: usize,
+    pub pooled_columns: usize,
+    pub unit: &'static str,
+}
+
+impl Pseudobulk {
+    pub fn replicates(&self) -> Vec<Replicates> {
+        let cell_type = self.group_keys.iter().position(|key| key == "cell_type");
+        let mut strata = std::collections::BTreeMap::new();
+        let donors = self.samples.iter().any(|s| s.donor.is_some());
+        for s in &self.samples {
+            let key = (cell_type.map(|i| s.labels[i].clone()), s.condition.clone());
+            let (units, pooled) = strata.entry(key).or_insert_with(|| (BTreeSet::new(), 0));
+            if s.sample_ids.len() != 1 {
+                *pooled += 1;
+            } else {
+                units.insert(s.donor.as_ref().unwrap_or(&s.sample_ids[0]));
+            }
+        }
+        strata
+            .into_iter()
+            .map(
+                |((cell_type, condition), (units, pooled_columns))| Replicates {
+                    cell_type,
+                    condition,
+                    distinct_units: units.len(),
+                    pooled_columns,
+                    unit: if donors { "donor" } else { "sample" },
+                },
+            )
+            .collect()
+    }
 }

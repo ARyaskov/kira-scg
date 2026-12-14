@@ -331,3 +331,104 @@ fn p_value_adjustment_uses_defined_tests_and_restores_gene_order() {
     assert_eq!(adjust_p_values(&p, Adjustment::None).unwrap(), p);
     assert!(adjust_p_values(&[Some(f64::NAN)], Adjustment::Bh).is_err());
 }
+
+#[test]
+fn wilcoxon_auto_uses_exact_hypergeometric_tail_for_single_detection() {
+    use kira_scg::de::{
+        Alternative, PValueMethod, RankPValueOptions, WilcoxonOptions, wilcoxon_sparse,
+        wilcoxon_sparse_with_p_value,
+    };
+
+    let test = WilcoxonOptions {
+        alternative: Alternative::Greater,
+        ..WilcoxonOptions::default()
+    };
+    let actual =
+        wilcoxon_sparse_with_p_value(&[1.0], 10, &[], 990, test, RankPValueOptions::default())
+            .unwrap();
+    assert_eq!(actual.p_value_method, Some(PValueMethod::Exact));
+    assert!((actual.p_value.unwrap() - 0.01).abs() < 1e-14);
+    let asymptotic = wilcoxon_sparse(&[1.0], 10, &[], 990, test).unwrap();
+    assert!(asymptotic.p_value.unwrap() < 2e-23);
+    assert_eq!(actual.u, asymptotic.u);
+    assert_eq!(actual.auroc, asymptotic.auroc);
+
+    let reflected = wilcoxon_sparse_with_p_value(
+        &[],
+        990,
+        &[1.0],
+        10,
+        WilcoxonOptions {
+            alternative: Alternative::Less,
+            ..test
+        },
+        RankPValueOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(reflected.p_value, actual.p_value);
+}
+
+#[test]
+fn wilcoxon_permutation_methods_match_pooled_labels_with_signed_ties() {
+    use kira_scg::de::{
+        Alternative, PValueMethod, RankPValueOptions, WilcoxonOptions, wilcoxon_sparse_with_p_value,
+    };
+
+    let values = [-2.0, 4.0, 0.0, -2.0, 0.0];
+    let pair_score = |left, right| match f64::total_cmp(&left, &right) {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Equal => 1,
+        std::cmp::Ordering::Greater => 2,
+    };
+    let score = |chosen: [usize; 2]| -> u32 {
+        chosen
+            .into_iter()
+            .map(|i| {
+                (0..values.len())
+                    .filter(|j| !chosen.contains(j))
+                    .map(|j| pair_score(values[i], values[j]))
+                    .sum::<u32>()
+            })
+            .sum()
+    };
+    let observed = score([0, 1]);
+    let scores: Vec<_> = (0..values.len())
+        .flat_map(|i| (i + 1..values.len()).map(move |j| score([i, j])))
+        .collect();
+    let lower = scores.iter().filter(|&&sample| sample <= observed).count() as f64 / 10.0;
+    let upper = scores.iter().filter(|&&sample| sample >= observed).count() as f64 / 10.0;
+    for (alternative, expected) in [
+        (Alternative::Less, lower),
+        (Alternative::Greater, upper),
+        (Alternative::TwoSided, (2.0 * lower.min(upper)).min(1.0)),
+    ] {
+        for (method, tolerance) in [
+            (PValueMethod::Exact, 1e-14),
+            (PValueMethod::Permutation, 0.02),
+        ] {
+            let test = || {
+                wilcoxon_sparse_with_p_value(
+                    &[-2.0, 4.0],
+                    2,
+                    &[-2.0],
+                    3,
+                    WilcoxonOptions {
+                        alternative,
+                        ..WilcoxonOptions::default()
+                    },
+                    RankPValueOptions {
+                        method,
+                        permutations: 10_000,
+                        seed: 274,
+                    },
+                )
+                .unwrap()
+            };
+            let actual = test();
+            assert_eq!(actual.p_value_method, Some(method));
+            assert_eq!(actual.u, Some(f64::from(observed) / 2.0));
+            assert!((actual.p_value.unwrap() - expected).abs() < tolerance);
+            assert_eq!(actual.p_value, test().p_value);
+        }
+    }
+}

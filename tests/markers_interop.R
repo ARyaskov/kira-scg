@@ -20,7 +20,7 @@ check_markers <- function(binary) {
         "markers", "--input", "tests/fixtures/dirty_10x",
         "--metadata", shQuote(metadata), "--group-by", "cluster",
         "--group", "A", "--reference", "B", "--method", "wilcoxon",
-        "--continuity-correction", "--out", shQuote(output)
+        "--continuity-correction", "--pvalue-method", "asymptotic", "--out", shQuote(output)
     ))
     stopifnot(status == 0L)
     table <- read.delim(file.path(output, "markers.tsv"), row.names = "gene_id")
@@ -51,6 +51,33 @@ check_markers <- function(binary) {
     stopifnot(isTRUE(all.equal(table$auroc, reference$auc, tolerance = 1e-12)))
     stopifnot(isTRUE(all.equal(table$p_value, reference$pval, tolerance = 1e-12)))
     message("Presto Wilcoxon U, AUROC, and p-value checks passed.")
+
+    normalized_output <- file.path(scratch, "markers-normalized")
+    status <- system2(binary, c(
+        "markers", "--input", "tests/fixtures/dirty_10x",
+        "--metadata", shQuote(metadata), "--group-by", "cluster",
+        "--group", "A", "--reference", "B", "--method", "wilcoxon",
+        "--normalize", "--fold-change", "seurat", "--adjust-method", "bonferroni",
+        "--pvalue-method", "asymptotic", "--continuity-correction",
+        "--out", shQuote(normalized_output)
+    ))
+    stopifnot(status == 0L)
+    table <- read.delim(file.path(normalized_output, "markers.tsv"), row.names = "gene_id")
+    stopifnot(setequal(rownames(table), rownames(counts)))
+    object <- Seurat::CreateSeuratObject(counts)
+    object$cluster <- group
+    object <- Seurat::NormalizeData(object, verbose = FALSE)
+    seurat <- Seurat::FindMarkers(
+        object, group.by = "cluster", ident.1 = "A", ident.2 = "B",
+        test.use = "wilcox", min.pct = 0, logfc.threshold = 0,
+        min.cells.group = 2, min.cells.feature = 1, verbose = FALSE
+    )
+    stopifnot(setequal(rownames(seurat), rownames(counts)))
+    seurat <- seurat[rownames(table), ]
+    stopifnot(isTRUE(all.equal(table$log2_fold_change, seurat$avg_log2FC, tolerance = 2e-6)))
+    stopifnot(isTRUE(all.equal(table$p_value, seurat$p_val, tolerance = 1e-12)))
+    stopifnot(isTRUE(all.equal(table$p_adjusted, seurat$p_val_adj, tolerance = 1e-12)))
+    message("Seurat FindMarkers log fold change, Wilcoxon, and Bonferroni checks passed.")
 }
 
 check_markers(commandArgs(trailingOnly = TRUE)[[1]])

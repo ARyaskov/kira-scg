@@ -8,7 +8,7 @@ The CLI supports
 - QC metrics for cells and genes
 - cell/gene filtering
 - optional normalization (`log1p` after library-size scaling)
-- optional HVG selection (`legacy-dispersion`, `scanpy-seurat`, or `kira`)
+- [batch-aware HVG selection](docs/HVG.md) with `scanpy-seurat`, `seurat-v3`, `kira`, and `legacy-dispersion`
 - optional PCA
 - optional AnnData `.h5ad` export
 - barcode-aligned categorical and numeric metadata
@@ -68,11 +68,13 @@ kira-scg qc \
 ```
 
 Notes:
-- Use `--cell-qc-tsv cells.tsv` for every input RNA barcode, its pre-filter QC metrics, the keep decision, and the two cell filter criteria. The TSV preserves input order and includes rejected cells.
+- Use `--cell-qc-tsv cells.tsv` for every input RNA barcode, its pre-filter QC metrics, the keep decision, and the reasons for rejection. The TSV preserves input order and includes rejected cells.
 - `--filter-order cells-first` evaluates the gene threshold on retained cells. The default, `simultaneous`, evaluates both masks on the input matrix.
-- `--max-mt` uses a fraction from 0 to 1. `--mito-genes` overrides the prefix rule with a file containing one gene identifier or symbol per line. The H5AD column `pct_counts_mt` uses percentages from 0 to 100.
-- `scanpy-seurat` implements the single-batch Seurat flavor of Scanpy 1.11.5. `scanpy` remains an alias for `legacy-dispersion`.
-- HVG requires `--normalize`. Pass `--no-hvg` to normalize without selecting highly variable genes.
+- `--max-mt` uses a fraction from 0 to 1. `--mito-genes` overrides imported `var.mt` flags and prefix matching with a file containing one gene identifier or symbol per line. The H5AD column `pct_counts_mt` uses percentages from 0 to 100.
+- See [sample-aware QC](docs/ADVANCED_QC.md) for MAD cutoffs, gene sets, and empty libraries. Input cells with zero counts are dropped by default.
+- The default with `--normalize` and the `scanpy` alias now select `scanpy-seurat`. Use `--hvg-mode legacy-dispersion` to reproduce the old dispersion algorithm or `--no-hvg` to skip selection.
+- `--hvg-mode seurat-v3` uses raw integer counts before optional normalization. Other HVG modes require normalization. Use `--batch-key` for batch-aware selection.
+- [H5AD import and export](docs/ANNDATA_COMPATIBILITY.md) support selecting gene annotations, retaining layers, and resolving metadata conflicts. [Convert Zarr, MuData, and Loom](docs/CONVERSION.md) with the optional Python adapter.
 - With normalization enabled, H5AD stores filtered input counts in `layers["counts"]` and log-normalized expression in `X`.
 - PCA requires HVG and at least two retained cells. It centers expression implicitly and exports scores, gene loadings, and explained variance in Scanpy-compatible fields.
 - `--threads <N>` is supported here too.
@@ -84,6 +86,8 @@ kira-scg markers --input cells.h5ad --layer X --expression-scale log1p \
   --group-by cell_type --method wilcoxon --top 100 --out markers/
 ```
 
+Both `markers` and `pseudobulk` default to `Gene Expression`. Use `--feature-type` to select another assay.
+The default Wilcoxon method is adaptive. For an asymptotic reference comparison, pass `--pvalue-method asymptotic` and align tie and continuity corrections.
 The command writes a ranked TSV, a summary, and pipeline provenance.
 See [marker discovery](docs/MARKERS.md) and [statistical definitions](docs/STATISTICS.md).
 Cell-level comparisons are exploratory. Condition-level inference requires independent biological samples.
@@ -95,18 +99,18 @@ kira-scg pseudobulk --input cells.h5ad --layer counts \
   --group-by cell_type,sample_id --min-cells 10 --format both --out pseudobulk/
 ```
 
-The command writes exact integer counts with gene and sample annotations.
+The command writes exact integer counts, sample annotations, and an aligned `design.tsv` with replicate diagnostics in `summary.json`.
 See [pseudobulk](docs/PSEUDOBULK.md) and [metadata import](docs/METADATA.md).
 
 ## Runtime notes
 - Set `KIRA_STATS=1` to print per-stage timings.
-- The library exports the validated `kira_scio::SoaCscMatrix` from kira-scio 0.3.0 as `kira_scg::Matrix`. Gene-by-cell CSC uses `u64` offsets, `u32` gene indices, and `f32` values. Exact integer expression is available for rank comparisons and count-based outputs. Statistical moments use `f64`.
+- The Rust API now owns the validated `kira_scg::Matrix` buffers so normalization can reuse the sparse structure. Convert a `kira_scio::SoaCscMatrix` with `.into()` (copies buffers) and convert back with `.try_into()`. Gene-by-cell CSC uses `u64` offsets, `u32` gene indices, and `f32` values. Exact integer expression is available for rank comparisons and count-based outputs. Statistical moments use `f64`.
 - Load summary reports discovered matrix/features/barcodes paths.
 
 The [benchmark guide](docs/BENCHMARKS.md) includes an offline synthetic generator,
 public dataset configurations, and measured runtime and peak memory.
 [PCA optimization](docs/PCA_OPTIMIZATION.md) documents the projection kernels and NumPy comparisons.
-Python and R are optional tools for scientific validation.
+See [scientific validation](docs/VALIDATION.md) for the Python and R comparisons and their limits.
 
 ## Golden checks
 Use the built-in smoke/golden checker to verify that utility output is still correct on fixed 10x fixtures.

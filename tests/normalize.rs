@@ -12,7 +12,9 @@ fn fused_pass_matches_two_pass_reference() {
         (2, 1, 5.0),
     ];
     let mut m = common::build_csc(3, 2, &triples);
+    let structure = (m.row_idx().as_ptr(), m.col_ptr().as_ptr());
     log_normalize_csc(&mut m, 10000.0, false).unwrap();
+    assert_eq!(structure, (m.row_idx().as_ptr(), m.col_ptr().as_ptr()));
 
     let expected = [
         2500.0_f32.ln_1p(),

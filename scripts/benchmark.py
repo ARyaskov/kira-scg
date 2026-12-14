@@ -34,18 +34,24 @@ def generate(args):
         matrix.write("%%MatrixMarket matrix coordinate integer general\n")
         matrix.write(f"{args.genes} {args.cells} {args.cells * args.entries_per_cell}\n")
         for cell in range(1, args.cells + 1):
+            sample = ((cell - 1) // args.groups) % args.samples
+            depth = args.depth_factors[sample % len(args.depth_factors)]
             for gene in sorted(rng.sample(range(1, args.genes + 1), args.entries_per_cell)):
-                matrix.write(f"{gene} {cell} {rng.randrange(1, 41)}\n")
+                matrix.write(f"{gene} {cell} {depth * rng.randrange(1, 41)}\n")
     with (args.out / "metadata.tsv").open("w", encoding="utf-8", newline="\n") as metadata:
-        metadata.write("barcode\tcluster\tsample_id\n")
+        metadata.write("barcode\tcluster\tsample_id\tdonor_id\tcondition\tbatch\n")
         for index in range(args.cells):
             cluster = index % args.groups
             sample = (index // args.groups) % args.samples
-            metadata.write(f"cell_{index + 1}\tcluster_{cluster}\tsample_{sample}\n")
+            metadata.write(
+                f"cell_{index + 1}\tcluster_{cluster}\tsample_{sample}\t"
+                f"donor_{sample}\tcondition_{sample % 2}\tbatch_{sample // 2 % 2}\n"
+            )
     record = {
         "cells": args.cells,
         "genes": args.genes,
         "entries_per_cell": args.entries_per_cell,
+        "depth_factors": args.depth_factors,
         "clusters": args.groups,
         "samples": args.samples,
         "seed": args.seed,
@@ -96,6 +102,8 @@ def command(args, output):
         ]
     return [
         str(binary), "markers", *base, "--group-by", args.group_by or "cluster",
+        *(["--pvalue-method", args.pvalue_method, "--index-memory-mb", str(args.index_memory_mb)]
+          if args.workload == "wilcoxon" else []),
         "--method", args.workload, "--top", str(args.top), "--threads", str(args.threads),
         "--out", str(output),
     ]
@@ -168,6 +176,8 @@ def main():
     fixture.add_argument("--entries-per-cell", type=positive, default=60)
     fixture.add_argument("--groups", type=positive, default=8)
     fixture.add_argument("--samples", type=positive, default=16)
+    fixture.add_argument("--depth-factors", nargs="+", type=positive, default=[1],
+                         help="multiply counts by these factors cyclically across samples")
     fixture.add_argument("--seed", type=int, default=741)
     fixture.set_defaults(action=generate)
 
@@ -185,6 +195,9 @@ def main():
     benchmark.add_argument("--threads", type=positive, default=4)
     benchmark.add_argument("--hvg-top", type=positive, default=2_000)
     benchmark.add_argument("--components", type=positive, default=30)
+    benchmark.add_argument("--pvalue-method", choices=("auto", "asymptotic", "exact", "permutation"),
+                           default="auto")
+    benchmark.add_argument("--index-memory-mb", type=positive, default=1024)
     benchmark.add_argument("--repeats", type=positive, default=1)
     benchmark.set_defaults(action=run)
 

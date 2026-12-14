@@ -4,7 +4,7 @@ A dataset describes the active expression matrix and the original count source.
 10x MEX and Cell Ranger HDF5 readers declare counts using the format and
 encoded data type. Integer input preserves exact `u64` values aligned to CSC
 positions. A floating-point matrix declared as raw real counts stays
-floating-point, even when every value looks integral.
+floating-point unless checked conversion is explicitly requested on H5AD input.
 
 | Active scale | Count QC and normalization | Fold change |
 | --- | --- | --- |
@@ -31,3 +31,14 @@ matrix's structure. When retention is disabled, provenance still describes the
 original input encoding and the raw values become unavailable. An exact-count
 consumer must require the integer variant and must not reinterpret the rounded
 floating-point expression as counts.
+
+## Explicit integral count conversion
+
+For an H5AD floating-point counts layer use `--layer counts
+--coerce-integral-counts`. For floating-point X, declare raw provenance with
+`--expression-scale raw-real` when necessary. Each source value is checked
+before narrowing. It must be finite, nonnegative, integral and strictly
+below 2^24 for float32 or 2^53 for float64. The output records
+`coerced_float32` or `coerced_float64` in the input expression provenance.
+This check cannot recover information lost by earlier rounding or establish
+the biological origin of a matrix. Supply only known raw counts.

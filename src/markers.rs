@@ -1,15 +1,16 @@
 //! Corrected, deterministically ranked exploratory cell-level markers.
 
-use std::time::Instant;
+use std::{cmp::Ordering, collections::BinaryHeap, ops::Range, time::Instant};
 
 use serde::Serialize;
 
 use crate::de::{
     Alternative, Contrasts, DifferentialExpression, EffectConfig, EffectWorkspace, GeneEffect,
-    TestStatus, WilcoxonAnalysis, WilcoxonOptions, welch,
+    PValueMethod, RankPValueOptions, TestStatus, WilcoxonAnalysis, WilcoxonOptions, welch,
 };
 use crate::metadata::GroupAssignments;
 use crate::pipeline::log_step;
+use crate::stats::GeneIndex;
 use crate::types::Dataset;
 use crate::{Error, Result};
 
@@ -88,6 +89,8 @@ pub struct MarkerConfig {
     pub alternative: Alternative,
     pub tie_correction: bool,
     pub continuity_correction: bool,
+    pub p_value: RankPValueOptions,
+    pub index_memory_mb: usize,
     pub fold_change: Option<EffectConfig>,
     pub adjustment: Adjustment,
     pub direction: Direction,
@@ -123,6 +126,9 @@ impl MarkerConfig {
         if matches!(self.rank_by, RankBy::Auroc) && matches!(self.method, Method::Welch) {
             return Err(Error::invalid("AUROC ranking requires Wilcoxon"));
         }
+        if matches!(self.method, Method::Welch) && self.p_value.method != PValueMethod::Auto {
+            return Err(Error::invalid("p-value method selection requires Wilcoxon"));
+        }
         Ok(())
     }
 }
@@ -137,6 +143,9 @@ pub struct Marker {
     pub auroc: Option<f64>,
     pub p_value: Option<f64>,
     pub p_adjusted: Option<f64>,
+    pub log_p_value: Option<f64>,
+    pub log_p_adjusted: Option<f64>,
+    pub p_value_method: Option<PValueMethod>,
     pub status: TestStatus,
 }
 
@@ -150,6 +159,73 @@ pub struct ContrastMarkers {
     pub markers: Vec<Marker>,
 }
 
+struct RankedMarker {
+    marker: Marker,
+    key: f64,
+}
+
+impl RankedMarker {
+    fn new(marker: Marker, config: &MarkerConfig) -> Self {
+        Self {
+            key: ranking_key(&marker, config),
+            marker,
+        }
+    }
+}
+
+impl Ord for RankedMarker {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .key
+            .total_cmp(&self.key)
+            .then_with(|| {
+                self.marker
+                    .log_p_value
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&other.marker.log_p_value.unwrap_or(f64::INFINITY))
+            })
+            .then_with(|| self.marker.gene.cmp(&other.marker.gene))
+    }
+}
+
+impl PartialOrd for RankedMarker {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedMarker {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedMarker {}
+
+fn adjust_log_p_values(log_p: &mut [f64], defined_count: usize, method: Adjustment) {
+    // Only the per-gene family remains dense. NaN represents an undefined test.
+    let log_count = (defined_count as f64).ln();
+    match method {
+        Adjustment::None => (),
+        Adjustment::Bonferroni => {
+            for p in log_p.iter_mut().filter(|p| !p.is_nan()) {
+                *p = (*p + log_count).min(0.0);
+            }
+        }
+        Adjustment::Bh => {
+            let mut defined: Vec<_> = (0..log_p.len())
+                .filter(|&gene| !log_p[gene].is_nan())
+                .collect();
+            defined.sort_unstable_by(|&a, &b| log_p[a].total_cmp(&log_p[b]).then(a.cmp(&b)));
+            let mut minimum = 0.0_f64;
+            for (rank, gene) in defined.into_iter().enumerate().rev() {
+                minimum = minimum.min(log_p[gene] + (log_count - ((rank + 1) as f64).ln()));
+                log_p[gene] = minimum;
+            }
+        }
+    }
+}
+
 pub fn discover(
     dataset: &Dataset,
     groups: &GroupAssignments,
@@ -158,13 +234,12 @@ pub fn discover(
 ) -> Result<MarkerResults> {
     config.validate(dataset)?;
     let comparisons = contrasts.comparisons(groups)?;
-    let started = Instant::now();
-    let analysis = DifferentialExpression::new(dataset, groups)?;
-    log_step("markers-index", started, "");
-    let mut families: Vec<_> = comparisons
-        .iter()
-        .map(|_| Vec::<Option<f64>>::new())
-        .collect();
+    let mut families: Vec<_> = comparisons.iter().map(|_| Vec::<f64>::new()).collect();
+    let mut heaps = config.top.map(|_| {
+        (0..comparisons.len())
+            .map(|_| BinaryHeap::<RankedMarker>::new())
+            .collect::<Vec<_>>()
+    });
     let mut output: Vec<_> = comparisons
         .into_iter()
         .map(|comparison| ContrastMarkers {
@@ -174,16 +249,29 @@ pub fn discover(
         })
         .collect();
     let started = Instant::now();
-    test_genes(
+    test_dataset(
         dataset,
-        &analysis,
+        groups,
         contrasts,
         config,
         output.len(),
         |markers| {
             for (index, &marker) in markers.iter().enumerate() {
-                families[index].push(marker.p_value);
-                if passes_filters(&marker, config) {
+                families[index].push(marker.log_p_value.unwrap_or(f64::NAN));
+                if !passes_filters(&marker, config) {
+                    continue;
+                }
+                if let (Some(top), Some(heaps)) = (config.top, &mut heaps) {
+                    let heap = &mut heaps[index];
+                    let candidate = RankedMarker::new(marker, config);
+                    if heap.len() < top {
+                        heap.push(candidate);
+                    } else if let Some(mut worst) = heap.peek_mut()
+                        && candidate < *worst
+                    {
+                        *worst = candidate;
+                    }
+                } else {
                     output[index].markers.push(marker);
                 }
             }
@@ -191,40 +279,105 @@ pub fn discover(
     )?;
     log_step("markers-tests", started, "");
     let started = Instant::now();
-    for (contrast, p_values) in output.iter_mut().zip(families) {
-        contrast.n_tests = p_values.iter().flatten().count();
-        let adjusted = adjust_p_values(&p_values, config.adjustment)?;
+    for (index, (contrast, mut log_p)) in output.iter_mut().zip(families).enumerate() {
+        contrast.n_tests = log_p.iter().filter(|p| !p.is_nan()).count();
+        adjust_log_p_values(&mut log_p, contrast.n_tests, config.adjustment);
+        if let Some(heaps) = &mut heaps {
+            contrast.markers = std::mem::take(&mut heaps[index])
+                .into_sorted_vec()
+                .into_iter()
+                .map(|ranked| ranked.marker)
+                .collect();
+        } else {
+            contrast.markers.sort_unstable_by(|a, b| {
+                RankedMarker::new(*a, config).cmp(&RankedMarker::new(*b, config))
+            });
+        }
         for marker in &mut contrast.markers {
-            marker.p_adjusted = adjusted[marker.gene];
+            let adjusted = log_p[marker.gene];
+            marker.log_p_adjusted = (!adjusted.is_nan()).then_some(adjusted);
+            marker.p_adjusted = if config.adjustment == Adjustment::None {
+                marker.p_value
+            } else {
+                marker.log_p_adjusted.map(f64::exp)
+            };
         }
-        let compare = |a: &Marker, b: &Marker| {
-            let key_a = ranking_key(a, config);
-            let key_b = ranking_key(b, config);
-            key_b
-                .total_cmp(&key_a)
-                .then_with(|| {
-                    a.p_value
-                        .unwrap_or(f64::INFINITY)
-                        .total_cmp(&b.p_value.unwrap_or(f64::INFINITY))
-                })
-                .then_with(|| a.gene.cmp(&b.gene))
-        };
-        if let Some(top) = config.top
-            && top < contrast.markers.len()
-        {
-            contrast.markers.select_nth_unstable_by(top, compare);
-            contrast.markers.truncate(top);
-        }
-        contrast.markers.sort_unstable_by(compare);
     }
     log_step("markers-adjust", started, "");
     Ok(MarkerResults { contrasts: output })
 }
 
+fn test_dataset(
+    dataset: &Dataset,
+    groups: &GroupAssignments,
+    contrasts: Contrasts,
+    config: &MarkerConfig,
+    comparisons: usize,
+    mut visit: impl FnMut(&[Marker]),
+) -> Result<()> {
+    if matches!(config.method, Method::Welch) {
+        let analysis = DifferentialExpression::without_index(dataset, groups)?;
+        let mut effects = analysis.effects(contrasts, config.fold_change)?;
+        let mut rows = Vec::with_capacity(comparisons);
+        return effects.for_each_gene_csc(|gene, effects| {
+            rows.clear();
+            rows.extend(
+                effects
+                    .iter()
+                    .map(|&effect| welch_marker(gene, effect, config.alternative)),
+            );
+            visit(&rows);
+        });
+    }
+    let bytes = config
+        .index_memory_mb
+        .checked_mul(1024 * 1024)
+        .filter(|&bytes| bytes != 0)
+        .ok_or_else(|| Error::invalid("index memory budget must be positive and representable"))?;
+    let max_entries = bytes / GeneIndex::compact_entry_bytes(dataset);
+    let counts = GeneIndex::gene_counts(dataset)?;
+    let mut first = 0;
+    while first < counts.len() {
+        let mut remaining = max_entries;
+        let end = first
+            + counts[first..]
+                .iter()
+                .take_while(|&&count| {
+                    if let Some(next) = remaining.checked_sub(count) {
+                        remaining = next;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .count();
+        if end == first {
+            return Err(Error::invalid(format!(
+                "Wilcoxon index budget cannot hold gene {}; raise --index-memory-mb",
+                dataset.genes()[first].id
+            )));
+        }
+        let started = Instant::now();
+        let analysis =
+            DifferentialExpression::indexed_block(dataset, groups, first, &counts[first..end])?;
+        log_step("markers-index", started, &format!("genes={}", end - first));
+        test_genes(
+            dataset,
+            &analysis,
+            contrasts,
+            config,
+            comparisons,
+            first..end,
+            &mut visit,
+        )?;
+        first = end;
+    }
+    Ok(())
+}
+
 struct MarkerWorkspace<'a, 'data> {
     effects: EffectWorkspace<'a, 'data>,
-    ranks: Option<WilcoxonAnalysis<'a, 'data>>,
-    alternative: Alternative,
+    ranks: WilcoxonAnalysis<'a, 'data>,
 }
 
 impl<'a, 'data> MarkerWorkspace<'a, 'data> {
@@ -234,59 +387,34 @@ impl<'a, 'data> MarkerWorkspace<'a, 'data> {
         config: &MarkerConfig,
     ) -> Result<Self> {
         let effects = analysis.effects(contrasts, config.fold_change)?;
-        let ranks = match config.method {
-            Method::Welch => None,
-            Method::Wilcoxon => Some(analysis.wilcoxon(
-                contrasts,
-                WilcoxonOptions {
-                    alternative: config.alternative,
-                    tie_correction: config.tie_correction,
-                    continuity_correction: config.continuity_correction,
-                },
-            )?),
-        };
-        Ok(Self {
-            effects,
-            ranks,
-            alternative: config.alternative,
-        })
+        let ranks = analysis.wilcoxon_with_p_value(
+            contrasts,
+            WilcoxonOptions {
+                alternative: config.alternative,
+                tie_correction: config.tie_correction,
+                continuity_correction: config.continuity_correction,
+            },
+            config.p_value,
+        )?;
+        Ok(Self { effects, ranks })
     }
 
     fn gene(&mut self, gene: usize, output: &mut Vec<Marker>) -> Result<()> {
         let effects = self.effects.gene(gene)?;
-        let ranks = self
-            .ranks
-            .as_mut()
-            .map(|analysis| analysis.gene(gene))
-            .transpose()?;
-        output.extend(effects.iter().enumerate().map(|(index, &effect)| {
-            if let Some(ranks) = ranks {
-                let rank = ranks[index];
-                Marker {
-                    gene,
-                    effect,
-                    statistic: rank.z_score,
-                    z_score: rank.z_score,
-                    u: rank.u,
-                    auroc: rank.auroc,
-                    p_value: rank.p_value,
-                    p_adjusted: None,
-                    status: rank.status,
-                }
-            } else {
-                let result = welch(effect.group, effect.reference, self.alternative);
-                Marker {
-                    gene,
-                    effect,
-                    statistic: result.statistic,
-                    z_score: None,
-                    u: None,
-                    auroc: None,
-                    p_value: result.p_value,
-                    p_adjusted: None,
-                    status: result.status,
-                }
-            }
+        let ranks = self.ranks.gene(gene)?;
+        output.extend(effects.iter().zip(ranks).map(|(&effect, rank)| Marker {
+            gene,
+            effect,
+            statistic: rank.z_score,
+            z_score: rank.z_score,
+            u: rank.u,
+            auroc: rank.auroc,
+            p_value: rank.p_value,
+            p_adjusted: None,
+            log_p_value: rank.log_p_value,
+            log_p_adjusted: None,
+            p_value_method: rank.p_value_method,
+            status: rank.status,
         }));
         Ok(())
     }
@@ -298,6 +426,7 @@ fn test_genes(
     contrasts: Contrasts,
     config: &MarkerConfig,
     comparisons: usize,
+    genes: Range<usize>,
     mut visit: impl FnMut(&[Marker]),
 ) -> Result<()> {
     let make = || MarkerWorkspace::new(analysis, contrasts, config);
@@ -307,18 +436,18 @@ fn test_genes(
         let workers = rayon::current_num_threads()
             .min(16)
             .min((BATCH_ROWS / comparisons).max(1));
-        if workers > 1 && dataset.n_genes() >= 64 && dataset.nnz() >= 50_000 {
+        if workers > 1 && genes.len() >= 64 && dataset.nnz() >= 50_000 {
             use rayon::prelude::*;
             let per_worker = (BATCH_ROWS / comparisons / workers).clamp(1, 128);
             let mut workspaces = (0..workers)
                 .map(|_| Ok((make()?, Vec::with_capacity(per_worker * comparisons))))
                 .collect::<Result<Vec<_>>>()?;
-            for batch in (0..dataset.n_genes()).step_by(workers * per_worker) {
+            for batch in genes.clone().step_by(workers * per_worker) {
                 workspaces.par_iter_mut().enumerate().try_for_each(
                     |(index, (work, output))| -> Result<()> {
                         output.clear();
                         let first = batch + index * per_worker;
-                        for gene in first..(first + per_worker).min(dataset.n_genes()) {
+                        for gene in first..first.saturating_add(per_worker).min(genes.end) {
                             work.gene(gene, output)?;
                         }
                         Ok(())
@@ -335,12 +464,32 @@ fn test_genes(
     }
     let mut workspace = make()?;
     let mut rows = Vec::with_capacity(comparisons);
-    for gene in 0..dataset.n_genes() {
+    #[cfg(not(feature = "threads"))]
+    let _ = dataset;
+    for gene in genes {
         rows.clear();
         workspace.gene(gene, &mut rows)?;
         visit(&rows);
     }
     Ok(())
+}
+
+fn welch_marker(gene: usize, effect: GeneEffect, alternative: Alternative) -> Marker {
+    let result = welch(effect.group, effect.reference, alternative);
+    Marker {
+        gene,
+        effect,
+        statistic: result.statistic,
+        u: None,
+        z_score: None,
+        auroc: None,
+        p_value: result.p_value,
+        p_adjusted: None,
+        log_p_value: result.log_p_value,
+        log_p_adjusted: None,
+        p_value_method: None,
+        status: result.status,
+    }
 }
 
 fn passes_filters(marker: &Marker, config: &MarkerConfig) -> bool {
@@ -371,8 +520,9 @@ fn ranking_key(marker: &Marker, config: &MarkerConfig) -> f64 {
         Direction::Negative => -value,
     };
     let key = match config.rank_by {
-        RankBy::AdjustedP => marker.p_adjusted.map(|p| -p),
-        RankBy::PValue => marker.p_value.map(|p| -p),
+        // BH and Bonferroni are monotone. With the raw p-value as the
+        // secondary key, these two sort orders are identical.
+        RankBy::AdjustedP | RankBy::PValue => marker.log_p_value.map(|p| -p),
         RankBy::Statistic => marker.statistic.map(orient),
         RankBy::Log2FoldChange => marker.effect.log2_fold_change.map(orient),
         RankBy::Auroc => marker.auroc.map(|auc| orient(auc - 0.5)),

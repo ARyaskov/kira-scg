@@ -1,4 +1,4 @@
-use kira_scio::SoaCscMatrix;
+use crate::Matrix;
 
 use crate::error::{Error, Result};
 use crate::stats::cell_entries;
@@ -15,7 +15,7 @@ pub struct GeneQC {
 }
 
 /// Per-cell `n_counts`, expressed-gene count, and mitochondrial fraction.
-pub fn compute_cell_qc(matrix: &SoaCscMatrix, genes: &[Gene]) -> Result<CellQC> {
+pub fn compute_cell_qc(matrix: &Matrix, genes: &[Gene]) -> Result<CellQC> {
     compute_cell_qc_with(matrix, genes, |i| f64::from(matrix.values()[i]))
 }
 
@@ -29,7 +29,7 @@ pub(crate) fn compute_dataset_cell_qc(dataset: &Dataset) -> Result<CellQC> {
 }
 
 fn compute_cell_qc_with(
-    matrix: &SoaCscMatrix,
+    matrix: &Matrix,
     genes: &[Gene],
     value: impl Fn(usize) -> f64 + Sync,
 ) -> Result<CellQC> {
@@ -63,7 +63,7 @@ fn compute_cell_qc_with(
         *out_pct = if sum > 0.0 {
             (mt_sum / sum) as f32
         } else {
-            0.0
+            f32::NAN
         };
     };
 
@@ -92,12 +92,12 @@ fn compute_cell_qc_with(
 }
 
 /// Per-gene count of cells with a non-zero entry.
-pub fn compute_gene_qc(matrix: &SoaCscMatrix) -> Result<GeneQC> {
+pub fn compute_gene_qc(matrix: &Matrix) -> Result<GeneQC> {
     compute_gene_qc_for_cells(matrix, None)
 }
 
 pub(crate) fn compute_gene_qc_for_cells(
-    matrix: &SoaCscMatrix,
+    matrix: &Matrix,
     keep_cells: Option<&[bool]>,
 ) -> Result<GeneQC> {
     if keep_cells.is_some_and(|keep| keep.len() != matrix.n_cells()) {

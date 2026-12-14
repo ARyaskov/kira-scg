@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::filter::{FilterConfig, FilterOrder, build_cell_mask, build_gene_mask, filter_dataset};
-use crate::hvg::{HVGMode, HVGResult, run_hvg};
+use crate::hvg::{HVGMode, HVGResult, run_dataset_hvg};
 use crate::metadata::MatchReport;
 use crate::normalize::{NormalizeConfig, log_normalize_with_counts};
 use crate::pca::{PCAConfig, PCAResult, run_pca};
@@ -54,6 +54,13 @@ pub struct QcSummary {
     pub filter_order: FilterOrder,
     pub excluded_non_rna_features: usize,
     pub mitochondrial_annotation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "advanced_qc")]
+    pub advanced: Option<crate::qc::AdvancedReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_expression: Option<crate::types::ExpressionProvenance>,
     pub removal_reasons: RemovalReasons,
     pub before: QcCounts,
     pub after: QcCounts,
@@ -170,7 +177,7 @@ impl PipelinePlan {
             return Err(Error::invalid("scale_factor must be finite and > 0"));
         }
         if let Some(hvg) = &self.hvg {
-            if self.normalization.is_none() {
+            if self.normalization.is_none() && !matches!(hvg.mode, HVGMode::SeuratV3) {
                 return Err(Error::invalid("HVG requires normalization"));
             }
             if hvg.top_n == 0 || (!matches!(hvg.mode, HVGMode::Kira) && hvg.bins == 0) {
@@ -180,6 +187,9 @@ impl PipelinePlan {
         if let Some(pca) = self.pca {
             if self.hvg.is_none() {
                 return Err(Error::invalid("PCA requires HVG"));
+            }
+            if self.normalization.is_none() {
+                return Err(Error::invalid("PCA requires normalization"));
             }
             pca.requested_width()?;
         }
@@ -231,13 +241,27 @@ pub fn log_step(label: &str, start: Instant, extra: &str) {
 
 /// Run the validated plan on a dataset supplied by any input adapter.
 pub fn run(dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
+    run_with_options(dataset, plan, &crate::qc::AdvancedQc::default(), None)
+}
+
+pub fn run_with_options(
+    dataset: Dataset,
+    plan: &PipelinePlan,
+    advanced: &crate::qc::AdvancedQc,
+    batch_key: Option<&str>,
+) -> Result<QcResult> {
     plan.validate()?;
+    if batch_key.is_some() && plan.hvg.is_none() {
+        return Err(Error::invalid("--batch-key requires HVG selection"));
+    }
     if !dataset.expression().scale.is_raw() {
         return Err(Error::invalid(
             "count-based QC requires raw count expression",
         ));
     }
-    with_threads(plan.threads, || run_stages(dataset, plan))
+    with_threads(plan.threads, || {
+        run_stages(dataset, plan, advanced, batch_key)
+    })
 }
 
 pub fn with_threads<T: Send>(
@@ -258,7 +282,12 @@ pub fn with_threads<T: Send>(
     operation()
 }
 
-fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
+fn run_stages(
+    mut dataset: Dataset,
+    plan: &PipelinePlan,
+    advanced: &crate::qc::AdvancedQc,
+    batch_key: Option<&str>,
+) -> Result<QcResult> {
     let cfg = plan.qc;
     #[cfg(feature = "threads")]
     let threads = rayon::current_num_threads();
@@ -267,22 +296,31 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
     let overall = Instant::now();
     let excluded_non_rna_features = dataset.genes().iter().filter(|gene| !gene.is_rna()).count();
     if excluded_non_rna_features != 0 {
-        let keep_rna: Vec<_> = dataset.genes().iter().map(|gene| gene.is_rna()).collect();
-        if keep_rna.iter().all(|&keep| !keep) {
-            return Err(Error::invalid("input contains no Gene Expression features"));
-        }
-        let keep_cells = vec![true; dataset.n_cells()];
-        dataset = filter_dataset(dataset, &keep_rna, &keep_cells)?;
+        dataset = dataset.select_feature_type(crate::types::RNA_FEATURE_TYPE)?;
     }
+    let input_expression = dataset.expression().clone();
+    let imported_flags = (0..dataset.n_genes())
+        .filter(|&row| dataset.feature_metadata().binary_flag("mt", row).is_some())
+        .count();
     let mitochondrial_annotation = if let Some(annotation) = &plan.mito_genes {
         for gene in dataset.genes_mut() {
             gene.is_mito =
                 annotation.genes.contains(&*gene.id) || annotation.genes.contains(&*gene.name);
         }
         annotation.source.clone()
+    } else if imported_flags > 0 {
+        if imported_flags == dataset.n_genes() {
+            "var/mt"
+        } else {
+            "var/mt+prefixes"
+        }
+        .to_owned()
     } else {
         "prefixes".to_string()
     };
+    if !dataset.genes().iter().any(|g| g.is_mito) {
+        eprintln!("Warning: no mitochondrial genes identified using {mitochondrial_annotation}");
+    }
     let before = QcCounts {
         n_cells: dataset.n_cells(),
         n_genes: dataset.n_genes(),
@@ -291,7 +329,8 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
 
     let t_qc = Instant::now();
     let pre_cell_qc = compute_dataset_cell_qc(&dataset)?;
-    let keep_cell = build_cell_mask(&pre_cell_qc, &cfg);
+    let mut keep_cell = build_cell_mask(&pre_cell_qc, &cfg);
+    let mut additional = advanced.apply(&dataset, &pre_cell_qc, &cfg, &mut keep_cell)?;
     let gene_cell_mask = match plan.filter_order {
         FilterOrder::Simultaneous => None,
         FilterOrder::CellsFirst => Some(keep_cell.as_slice()),
@@ -331,9 +370,27 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
 
     let t_qc_post = Instant::now();
     let cell_qc = compute_dataset_cell_qc(&dataset)?;
+    additional.finish(&dataset, &cell_qc)?;
     let gene_qc = compute_gene_qc(dataset.matrix())?;
     log_step("qc-post", t_qc_post, "");
 
+    let select_hvg = |dataset: &Dataset, config: &HvgConfig| -> Result<HVGResult> {
+        let started = Instant::now();
+        let hvg = run_dataset_hvg(dataset, config.mode, config.top_n, config.bins, batch_key)?;
+        let selected = hvg.highly_variable.iter().filter(|&&v| v).count();
+        log_step(
+            "hvg",
+            started,
+            &format!("selected={selected} top_n={}", config.top_n),
+        );
+        Ok(hvg)
+    };
+    let raw_hvg = plan
+        .hvg
+        .as_ref()
+        .filter(|h| matches!(h.mode, HVGMode::SeuratV3))
+        .map(|h| select_hvg(&dataset, h))
+        .transpose()?;
     let counts =
         (plan.retain_counts && plan.normalization.is_some() && dataset.integer_counts().is_none())
             .then(|| dataset.matrix().values().to_vec());
@@ -356,18 +413,14 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
     let mut hvg_result = None;
     let mut hvg_summary = None;
     if let Some(config) = &plan.hvg {
-        let t_hvg = Instant::now();
-        let hvg_top = config.top_n;
-        let hvg = run_hvg(dataset.matrix(), config.mode, hvg_top, config.bins)?;
+        let hvg = match raw_hvg {
+            Some(hvg) => hvg,
+            None => select_hvg(&dataset, config)?,
+        };
         let n_selected = hvg.highly_variable.iter().filter(|&&v| v).count();
-        log_step(
-            "hvg",
-            t_hvg,
-            &format!("selected={n_selected} top_n={hvg_top}"),
-        );
         hvg_summary = Some(HvgSummary {
             mode: config.mode.name().to_string(),
-            top_n: hvg_top,
+            top_n: config.top_n,
             bins: config.bins,
             n_selected,
         });
@@ -422,6 +475,13 @@ fn run_stages(mut dataset: Dataset, plan: &PipelinePlan) -> Result<QcResult> {
         filter_order: plan.filter_order,
         excluded_non_rna_features,
         mitochondrial_annotation,
+        advanced: (!additional.is_empty()).then_some(additional),
+        batch_key: batch_key.map(str::to_owned),
+        input_expression: input_expression
+            .source_matrix
+            .as_deref()
+            .is_some_and(|m| !matches!(m, "matrix.mtx" | "/matrix"))
+            .then_some(input_expression),
         removal_reasons,
         before,
         after,

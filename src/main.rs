@@ -6,7 +6,7 @@ use clap::Parser;
 
 use kira_scg::cli::{Cli, Command, HvgModeCli};
 use kira_scg::error::{Error, Result};
-use kira_scg::export::export_h5ad;
+use kira_scg::export::export_with_layers;
 use kira_scg::filter::FilterConfig;
 use kira_scg::hvg::HVGMode;
 use kira_scg::input::{SummaryFiles, load_with_options};
@@ -14,7 +14,8 @@ use kira_scg::normalize::NormalizeConfig;
 use kira_scg::output::{check_distinct_outputs, check_input_output, write_atomic, write_json};
 use kira_scg::pca::PCAConfig;
 use kira_scg::pipeline::{
-    ExportSummary, HvgConfig, MitoAnnotation, PipelinePlan, log_step, run, validate_threads,
+    ExportSummary, HvgConfig, MitoAnnotation, PipelinePlan, log_step, run_with_options,
+    validate_threads,
 };
 
 #[path = "commands/markers.rs"]
@@ -54,6 +55,10 @@ fn main() -> Result<()> {
             normalize,
             scale_factor,
             hvg_mode,
+            batch_key,
+            advanced,
+            metadata_conflicts,
+            keep_layer,
             no_hvg,
             hvg_top,
             hvg_bins,
@@ -83,12 +88,15 @@ fn main() -> Result<()> {
                 for &previous in &outputs[..index] {
                     check_distinct_outputs(previous, path)?;
                 }
+                for annotation in advanced.input_paths() {
+                    check_input_output(annotation, path)?;
+                }
                 for annotation in [&mito_genes, &metadata_args.metadata].into_iter().flatten() {
                     check_input_output(annotation, path)?;
                 }
             }
             let hvg_mode =
-                hvg_mode.or_else(|| (normalize && !no_hvg).then_some(HvgModeCli::LegacyDispersion));
+                hvg_mode.or_else(|| (normalize && !no_hvg).then_some(HvgModeCli::ScanpySeurat));
             let plan = PipelinePlan {
                 qc: FilterConfig {
                     min_genes_per_cell: min_genes,
@@ -108,6 +116,7 @@ fn main() -> Result<()> {
                     mode: match mode {
                         HvgModeCli::LegacyDispersion => HVGMode::LegacyDispersion,
                         HvgModeCli::ScanpySeurat => HVGMode::ScanpySeurat,
+                        HvgModeCli::SeuratV3 => HVGMode::SeuratV3,
                         HvgModeCli::Kira => HVGMode::Kira,
                     },
                     top_n: hvg_top,
@@ -137,13 +146,48 @@ fn main() -> Result<()> {
                 ),
             );
             let metadata_match = metadata_args.import(&mut loaded.dataset)?;
-            let mut result = run(loaded.dataset, &plan)?;
+            let mut result =
+                run_with_options(loaded.dataset, &plan, &advanced, batch_key.as_deref())?;
             result.summary.metadata_match = metadata_match;
             result.summary.input_dir = Some(input.to_string_lossy().into_owned());
 
             if let Some(path) = export_h5ad_path {
                 let t_export = Instant::now();
-                export_h5ad(&path, &result)?;
+                let mut layers = Vec::new();
+                if result.summary.input_expression.is_some() {
+                    eprintln!(
+                        "H5AD export rebuilds X, QC and derived results. Only requested extra layers are copied. Source raw, embeddings, graphs and uns are omitted."
+                    );
+                }
+                for name in keep_layer {
+                    let layer = format!("layers/{name}");
+                    let opts = kira_scg::input::InputOptions {
+                        layer: Some(&layer),
+                        expression_scale: None,
+                        coerce_integral_counts: false,
+                        ..expression.options()?
+                    };
+                    let extra = load_with_options(&input, opts)?.dataset;
+                    let ids: std::collections::HashSet<_> =
+                        result.dataset.genes().iter().map(|g| &g.id).collect();
+                    let cells: std::collections::HashSet<_> =
+                        result.dataset.cells().iter().map(|c| &c.id).collect();
+                    let keep_genes: Vec<_> = extra
+                        .genes()
+                        .iter()
+                        .map(|g| g.is_rna() && ids.contains(&g.id))
+                        .collect();
+                    let keep_cells: Vec<_> = extra
+                        .cells()
+                        .iter()
+                        .map(|c| cells.contains(&c.id))
+                        .collect();
+                    layers.push((
+                        name,
+                        kira_scg::filter::filter_dataset(extra, &keep_genes, &keep_cells)?,
+                    ));
+                }
+                export_with_layers(&path, &result, metadata_conflicts, &layers)?;
                 log_step(
                     "export-h5ad",
                     t_export,
@@ -163,7 +207,7 @@ fn main() -> Result<()> {
                     let file = File::create(temporary).map_err(|error| Error::io(&path, error))?;
                     let mut writer = BufWriter::new(&file);
                     report
-                        .write_tsv(&mut writer)
+                        .write_tsv_with_advanced(&mut writer, result.summary.advanced.as_ref())
                         .map_err(|error| Error::io(&path, error))?;
                     writer.flush().map_err(|error| Error::io(&path, error))?;
                     file.sync_all().map_err(|error| Error::io(&path, error))

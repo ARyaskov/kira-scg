@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use kira_scio::SoaCscMatrix;
+use crate::Matrix;
 use serde::{Deserialize, Serialize};
 
 use crate::metadata::{self, CellMetadata, ImportOptions, MatchReport};
@@ -91,6 +91,8 @@ impl ExpressionScale {
 #[serde(rename_all = "snake_case")]
 pub enum CountProvenance {
     IntegerEncoded,
+    CoercedFloat32,
+    CoercedFloat64,
     RealValued,
     Unavailable,
 }
@@ -111,7 +113,7 @@ pub enum RawCounts<'a> {
 
 #[derive(Debug)]
 pub struct Dataset {
-    matrix: SoaCscMatrix,
+    matrix: Matrix,
     integer_values: Option<Vec<u64>>,
     expression: ExpressionProvenance,
     cell_metadata: CellMetadata,
@@ -122,13 +124,13 @@ pub struct Dataset {
 
 impl Dataset {
     /// Build a dataset whose floating-point matrix is declared as raw real counts.
-    pub fn new(matrix: SoaCscMatrix, genes: Vec<Gene>, cells: Vec<Cell>) -> Result<Self> {
+    pub fn new(matrix: Matrix, genes: Vec<Gene>, cells: Vec<Cell>) -> Result<Self> {
         Self::new_expression(matrix, genes, cells, ExpressionScale::RawRealCounts)
     }
 
     /// Build a dataset with an explicit interpretation of its floating-point expression.
     pub fn new_expression(
-        matrix: SoaCscMatrix,
+        matrix: Matrix,
         genes: Vec<Gene>,
         cells: Vec<Cell>,
         scale: ExpressionScale,
@@ -226,7 +228,12 @@ impl Dataset {
 
     /// Exact source counts aligned to the matrix indices, when loaded from integer input.
     pub fn integer_counts(&self) -> Option<&[u64]> {
-        if self.expression.count_provenance == CountProvenance::IntegerEncoded {
+        if matches!(
+            self.expression.count_provenance,
+            CountProvenance::IntegerEncoded
+                | CountProvenance::CoercedFloat32
+                | CountProvenance::CoercedFloat64
+        ) {
             self.integer_values.as_deref()
         } else {
             None
@@ -252,6 +259,15 @@ impl Dataset {
         self.expression.source_matrix = Some(name.into());
     }
 
+    #[cfg(feature = "hdf5-io")]
+    pub(crate) fn mark_coerced_counts(&mut self, single: bool) {
+        self.expression.count_provenance = if single {
+            CountProvenance::CoercedFloat32
+        } else {
+            CountProvenance::CoercedFloat64
+        };
+    }
+
     pub(crate) fn mark_log_normalized(&mut self, scale_factor: f32) {
         self.expression.scale = ExpressionScale::Log1pNormalized {
             scale_factor: Some(f64::from(scale_factor)),
@@ -270,11 +286,48 @@ impl Dataset {
         }
     }
 
-    pub(crate) fn discard_integer_counts(&mut self) {
-        self.integer_values = None;
+    /// Release retained raw counts only after transforming the active expression.
+    pub fn discard_integer_counts(&mut self) {
+        if !self.expression.scale.is_raw()
+            && matches!(
+                self.expression.count_provenance,
+                CountProvenance::IntegerEncoded
+                    | CountProvenance::CoercedFloat32
+                    | CountProvenance::CoercedFloat64
+            )
+        {
+            self.integer_values = None;
+        }
     }
 
-    pub fn matrix(&self) -> &SoaCscMatrix {
+    /// Select a single modality before computing library sizes or testing families.
+    pub fn select_feature_type(self, feature_type: &str) -> Result<Self> {
+        let keep: Vec<_> = self
+            .genes
+            .iter()
+            .map(|g| g.feature_type() == feature_type)
+            .collect();
+        if !keep.iter().any(|&v| v) {
+            return Err(Error::invalid(format!(
+                "input contains no {feature_type} features"
+            )));
+        }
+        let cells = vec![true; self.n_cells()];
+        crate::filter::filter_dataset(self, &keep, &cells)
+    }
+
+    pub fn compose_sample_key(&mut self, columns: &[String], name: &str) -> Result<()> {
+        self.cell_metadata.composite_key(columns, name)
+    }
+
+    pub fn categorize_metadata(&mut self, names: &[String]) -> Result<()> {
+        for name in names {
+            self.cell_metadata.categorize(name)?;
+        }
+        Ok(())
+    }
+
+    pub fn matrix(&self) -> &Matrix {
         &self.matrix
     }
 
@@ -320,7 +373,7 @@ impl Dataset {
         Ok(report)
     }
 
-    pub(crate) fn normalization_input(&mut self) -> (&mut SoaCscMatrix, Option<&[u64]>) {
+    pub(crate) fn normalization_input(&mut self) -> (&mut Matrix, Option<&[u64]>) {
         (&mut self.matrix, self.integer_values.as_deref())
     }
 
@@ -365,7 +418,7 @@ impl Dataset {
 }
 
 pub(crate) struct DatasetParts {
-    pub matrix: SoaCscMatrix,
+    pub matrix: Matrix,
     pub genes: Vec<Gene>,
     pub cells: Vec<Cell>,
     pub integer_values: Option<Vec<u64>>,
@@ -391,7 +444,7 @@ pub(crate) struct CscBuffers<T> {
 
 impl<T> CscInput<T> {
     fn into_checked_buffers(self) -> Result<CscBuffers<T>> {
-        SoaCscMatrix::check_dims(self.n_cells, self.n_genes)
+        Matrix::check_dims(self.n_cells, self.n_genes)
             .map_err(|error| Error::invalid(error.to_string()))?;
         let nnz = self.values.len();
         if self.col_ptr.len() != self.n_cells + 1
@@ -418,12 +471,12 @@ impl<T> CscInput<T> {
 }
 
 impl CscBuffers<f32> {
-    pub(crate) fn into_matrix(self, n_cells: usize, n_genes: usize) -> Result<SoaCscMatrix> {
+    pub(crate) fn into_matrix(self, n_cells: usize, n_genes: usize) -> Result<Matrix> {
         validated_csc(n_cells, n_genes, self.col_ptr, self.row_idx, self.values)
     }
 }
 
-impl TryFrom<CscInput<f32>> for SoaCscMatrix {
+impl TryFrom<CscInput<f32>> for Matrix {
     type Error = Error;
 
     fn try_from(input: CscInput<f32>) -> Result<Self> {
@@ -450,8 +503,8 @@ fn validated_csc(
     col_ptr: Vec<u64>,
     row_idx: Vec<u32>,
     values: Vec<f32>,
-) -> Result<SoaCscMatrix> {
-    SoaCscMatrix::try_from_csc(n_cells, n_genes, col_ptr, row_idx, values)
+) -> Result<Matrix> {
+    Matrix::try_from_csc(n_cells, n_genes, col_ptr, row_idx, values)
         .map_err(|error| Error::invalid(error.to_string()))
 }
 

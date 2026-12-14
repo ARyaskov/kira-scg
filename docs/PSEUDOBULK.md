@@ -12,7 +12,9 @@ Use `--metadata cells.tsv` to join external annotations to 10x or H5AD input.
 The raw active matrix must have exact integer provenance. Counts are summed
 with checked 64-bit unsigned arithmetic per gene and sample. Aggregation
 rejects transformed expression, real counts, and any count or library total
-that overflows. No normalization is applied.
+that overflows. Known H5AD floating-point counts can opt into
+[checked conversion](EXPRESSION_SCALES.md). No normalization is applied.
+The default feature type is `Gene Expression`.
 
 The default biological sample field is `sample_id`. Use `--sample-column`
 for another categorical field. Each resulting group must contain only one
@@ -23,6 +25,22 @@ group lists every source sample. The default donor and condition fields are
 retained cells in each group must have the same nonmissing value, even when
 sample pooling is permitted. Groups smaller than `--min-cells` and cells
 missing any grouping key are excluded and counted in the summary.
+
+A biological sample must have a consistent donor and condition across
+all retained groups. For repeated local IDs, use a composite key such as
+`--sample-key donor_id,visit` and include the corresponding columns in
+`--group-by`. A composite key changes identity checks. Group boundaries still follow
+`--group-by`. Use `--categorical` to convert integer identifiers.
+
+Rows of `design.tsv` follow matrix column order. The table records IDs,
+condition, batch, pooling, library size, cell count and the grouping columns.
+Use `--batch-column` to override `batch`. Groups with incomplete or mixed
+batch labels receive a blank batch and an explicit flag. H5AD obs exposes
+the individual grouping columns alongside canonical sample annotations.
+The replicate summary counts distinct donors, falling back to samples when
+donor annotations are absent. It stratifies by condition and by the literal
+group key `cell_type` when present. Pooled observations do not contribute
+independent units. Fewer than two units or any pooling triggers a warning.
 
 The Matrix Market file, `counts.mtx`, and optional dense `counts.tsv` use
 genes as rows and samples as columns. TSV rows are streamed. H5AD export

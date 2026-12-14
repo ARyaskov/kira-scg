@@ -3,15 +3,20 @@
 use serde::Serialize;
 
 use crate::metadata::GroupAssignments;
-use crate::stats::{GeneIndex, Moments};
+use crate::stats::{GeneIndex, Moments, cell_positions_for_genes};
 use crate::types::{Dataset, ExpressionScale};
 use crate::{Error, Result};
 
+mod rank_null;
 mod welch;
 mod wilcoxon;
 
+pub use rank_null::{PValueMethod, RankPValueOptions};
 pub use welch::{WelchResult, welch};
-pub use wilcoxon::{WilcoxonAnalysis, WilcoxonOptions, WilcoxonResult, wilcoxon_sparse};
+pub use wilcoxon::{
+    WilcoxonAnalysis, WilcoxonOptions, WilcoxonResult, wilcoxon_sparse,
+    wilcoxon_sparse_with_p_value,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +34,15 @@ impl Alternative {
             Self::Greater if statistic >= 0.0 => upper_tail_at_abs,
             Self::Less if statistic <= 0.0 => upper_tail_at_abs,
             Self::Greater | Self::Less => 1.0 - upper_tail_at_abs,
+        }
+    }
+
+    fn log_p_value(self, statistic: f64, log_upper_tail_at_abs: f64) -> f64 {
+        match self {
+            Self::TwoSided => log_upper_tail_at_abs + std::f64::consts::LN_2,
+            Self::Greater if statistic >= 0.0 => log_upper_tail_at_abs,
+            Self::Less if statistic <= 0.0 => log_upper_tail_at_abs,
+            Self::Greater | Self::Less => (-log_upper_tail_at_abs.exp()).ln_1p(),
         }
     }
 }
@@ -129,12 +143,21 @@ pub struct GeneEffect {
 pub struct DifferentialExpression<'a> {
     dataset: &'a Dataset,
     groups: &'a GroupAssignments,
-    index: GeneIndex<'a>,
+    index: Option<GeneIndex<'a>>,
 }
 
 impl<'a> DifferentialExpression<'a> {
     /// The assignments must describe the dataset's cell axis in the same order.
     pub fn new(dataset: &'a Dataset, groups: &'a GroupAssignments) -> Result<Self> {
+        let mut analysis = Self::without_index(dataset, groups)?;
+        analysis.index = Some(GeneIndex::compact(dataset)?);
+        Ok(analysis)
+    }
+
+    pub(crate) fn without_index(
+        dataset: &'a Dataset,
+        groups: &'a GroupAssignments,
+    ) -> Result<Self> {
         if dataset.n_cells() != groups.n_cells() {
             return Err(Error::invalid(
                 "group assignments do not match dataset cell count",
@@ -143,8 +166,19 @@ impl<'a> DifferentialExpression<'a> {
         Ok(Self {
             dataset,
             groups,
-            index: GeneIndex::new(dataset)?,
+            index: None,
         })
+    }
+
+    pub(crate) fn indexed_block(
+        dataset: &'a Dataset,
+        groups: &'a GroupAssignments,
+        first_gene: usize,
+        counts: &[usize],
+    ) -> Result<Self> {
+        let mut analysis = Self::without_index(dataset, groups)?;
+        analysis.index = Some(GeneIndex::compact_block(dataset, first_gene, counts)?);
+        Ok(analysis)
     }
 
     /// Visit each gene in source order, with contrasts in group order.
@@ -216,6 +250,59 @@ impl EffectWorkspace<'_, '_> {
     pub(crate) fn gene(&mut self, gene: usize) -> Result<&[GeneEffect]> {
         self.workspace
             .populate(self.analysis, gene, self.back_transform);
+        self.collect()
+    }
+
+    pub(crate) fn for_each_gene_csc(
+        &mut self,
+        mut visit: impl FnMut(usize, &[GeneEffect]),
+    ) -> Result<()> {
+        const BLOCK_BYTES: usize = 32 * 1024 * 1024;
+        let dataset = self.analysis.dataset;
+        let groups = self.analysis.groups;
+        let group_count = groups.groups().len();
+        let block_size = (BLOCK_BYTES / size_of::<Accumulator>() / group_count)
+            .max(1)
+            .min(dataset.n_genes().max(1));
+        let accumulator_count = block_size
+            .checked_mul(group_count)
+            .ok_or_else(|| Error::invalid("Welch accumulator dimensions overflow"))?;
+        let mut block = Vec::new();
+        block
+            .try_reserve_exact(accumulator_count)
+            .map_err(|_| Error::invalid("cannot allocate Welch accumulators"))?;
+        block.resize(accumulator_count, Accumulator::default());
+        let matrix = dataset.matrix();
+        let exact = dataset.integer_expression();
+        for start in (0..dataset.n_genes()).step_by(block_size) {
+            let end = start.saturating_add(block_size).min(dataset.n_genes());
+            let genes = start..end;
+            block.fill(Accumulator::default());
+            for (cell, group) in groups.iter().enumerate() {
+                let Some(group) = group else { continue };
+                for position in cell_positions_for_genes(matrix, cell, &genes) {
+                    let value = exact.map_or_else(
+                        || f64::from(matrix.values()[position]),
+                        |values| values[position] as f64,
+                    );
+                    let gene = matrix.row_idx()[position] as usize - start;
+                    block[gene * group_count + group].push(value, self.back_transform);
+                }
+            }
+            for (offset, accumulators) in block
+                .chunks_exact(group_count)
+                .take(end - start)
+                .enumerate()
+            {
+                self.workspace.groups.copy_from_slice(accumulators);
+                self.workspace.finish(groups);
+                visit(start + offset, self.collect()?);
+            }
+        }
+        Ok(())
+    }
+
+    fn collect(&mut self) -> Result<&[GeneEffect]> {
         self.results.clear();
         for &comparison in &self.comparisons {
             let group = self.workspace.groups[comparison.group];
@@ -250,6 +337,15 @@ struct Accumulator {
 }
 
 impl Accumulator {
+    fn push(&mut self, value: f64, back_transform: Option<f64>) {
+        self.moments.push(value);
+        self.linear_sum += match back_transform {
+            Some(factor) => (value * factor).exp_m1(),
+            None => value,
+        };
+        self.expressing += 1;
+    }
+
     fn merge(&mut self, other: Self) {
         self.moments.merge(other.moments);
         self.expressing += other.expressing;
@@ -299,21 +395,23 @@ impl Workspace {
         back_transform: Option<f64>,
     ) {
         self.groups.fill(Accumulator::default());
-        for (cell, value) in analysis.index.values(gene).expect("valid gene index") {
+        let index = analysis
+            .index
+            .as_ref()
+            .expect("indexed differential expression");
+        for (cell, value) in index.values(gene).expect("valid gene index") {
             if value == 0.0 {
                 continue;
             }
             if let Some(group) = analysis.groups.group_of(cell) {
-                let acc = &mut self.groups[group];
-                acc.moments.push(value);
-                acc.linear_sum += match back_transform {
-                    Some(factor) => (value * factor).exp_m1(),
-                    None => value,
-                };
-                acc.expressing += 1;
+                self.groups[group].push(value, back_transform);
             }
         }
-        for (acc, group) in self.groups.iter_mut().zip(analysis.groups.groups()) {
+        self.finish(analysis.groups);
+    }
+
+    fn finish(&mut self, groups: &GroupAssignments) {
+        for (acc, group) in self.groups.iter_mut().zip(groups.groups()) {
             acc.moments = acc
                 .moments
                 .with_zeros(group.size)

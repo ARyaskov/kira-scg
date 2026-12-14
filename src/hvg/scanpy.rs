@@ -1,5 +1,6 @@
 use crate::error::{Error, Result};
 use crate::hvg::{HVGResult, select_top_indices};
+use crate::types::Gene;
 
 /// Log-mean binning + within-bin z-score of dispersion; top `top_n`.
 pub fn run_scanpy_hvg(
@@ -8,8 +9,21 @@ pub fn run_scanpy_hvg(
     top_n: usize,
     bins: usize,
 ) -> Result<HVGResult> {
+    run(means, variances, top_n, bins, None)
+}
+
+pub(super) fn run(
+    means: Vec<f32>,
+    variances: Vec<f32>,
+    top_n: usize,
+    bins: usize,
+    genes: Option<&[Gene]>,
+) -> Result<HVGResult> {
     if bins == 0 {
         return Err(Error::invalid("hvg_bins must be > 0"));
+    }
+    if means.len() != variances.len() {
+        return Err(Error::invalid("HVG mean and variance lengths differ"));
     }
     let n = means.len();
     let mut dispersions = vec![0f32; n];
@@ -23,7 +37,7 @@ pub fn run_scanpy_hvg(
         let m = means[i];
         let v = variances[i];
         dispersions[i] = if m > 0.0 { v / m } else { 0.0 };
-        if m > 0.0 {
+        if m.is_finite() && v.is_finite() && m > 0.0 && v > 0.0 {
             let lm = m.ln();
             log_means[i] = lm;
             valid[i] = true;
@@ -50,15 +64,10 @@ pub fn run_scanpy_hvg(
 
     let bins_f = bins as f32;
     for i in 0..n {
-        let b = if valid[i] {
-            let mut idx = ((log_means[i] - min_log) / range * bins_f) as usize;
-            if idx >= bins {
-                idx = bins - 1;
-            }
-            idx
-        } else {
-            0
-        };
+        if !valid[i] {
+            continue;
+        }
+        let b = (((log_means[i] - min_log) / range * bins_f) as usize).min(bins - 1);
         bin_idx[i] = b;
 
         bin_count[b] += 1;
@@ -68,8 +77,11 @@ pub fn run_scanpy_hvg(
         bin_m2[b] += delta * delta2;
     }
 
-    let mut zscores = vec![0f32; n];
+    let mut zscores = vec![f32::NAN; n];
     for i in 0..n {
+        if !valid[i] {
+            continue;
+        }
         let b = bin_idx[i];
         let count = bin_count[b] as f32;
         let std = if count > 1.0 {
@@ -85,15 +97,13 @@ pub fn run_scanpy_hvg(
         };
     }
 
-    let (highly_variable, highly_variable_rank) = select_top_indices(&zscores, top_n);
+    let (highly_variable, highly_variable_rank) =
+        select_top_indices(&zscores, top_n, |_| true, genes);
 
     Ok(HVGResult {
-        means,
-        variances,
-        dispersions,
         zscores: Some(zscores),
-        residuals: None,
         highly_variable,
         highly_variable_rank,
+        ..HVGResult::from_moments(means, variances, dispersions)
     })
 }

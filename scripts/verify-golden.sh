@@ -126,7 +126,7 @@ echo "== QC Golden Checks =="
 printf "%-20s %-8s %-16s %-15s %s\n" "scenario" "status" "before(c,g,nnz)" "after(c,g,nnz)" "removed(c,g)"
 run_qc_case "clean_strict" "clean_10x" --min-genes 2 --min-cells 1 --max-mt 0.5
 run_qc_case "dirty_strict" "dirty_10x" --min-genes 2 --min-cells 1 --max-mt 0.2
-run_qc_case "clean_norm_hvg" "clean_10x" --min-genes 1 --min-cells 1 --max-mt 1.0 --normalize --hvg-mode scanpy --hvg-top 2 --hvg-bins 5
+run_qc_case "clean_norm_hvg" "clean_10x" --min-genes 1 --min-cells 1 --max-mt 1.0 --normalize --hvg-mode legacy-dispersion --hvg-top 2 --hvg-bins 5
 
 echo
 if [[ "$UPDATE" -eq 1 ]]; then

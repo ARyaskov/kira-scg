@@ -2,8 +2,7 @@
 
 ## Data and execution
 
-The internal matrix is the validated gene-by-cell CSC type from kira-scio
-0.3.0, with `u64` column offsets, `u32` row indices, and `f32` values. Both
+The internal matrix is an owned, validated gene-by-cell CSC matrix, with `u64` column offsets, `u32` row indices, and `f32` values. Both
 axis lengths are limited to the `u32` range.
 A dataset owns the matrix, its expression provenance, and axis metadata.
 Construction checks CSC dimensions, pointer bounds, gene indices, and finite
@@ -29,15 +28,16 @@ With `KIRA_STATS=1`, stage timings go to stderr.
    CSV and TSV annotations are joined to cells by barcode. The `load` report
    includes all modalities and shows Matrix Market header dimensions for MEX input.
    The reader checks the advertised coordinate record count before removing
-   zeros or combining duplicates. MEX discovery and the CSC type come from
-   kira-scio. The format adapters preserve count precision and expression
+   zeros or combining duplicates. MEX discovery uses kira-scio. Sorted MEX cell columns
+   stream into CSC buffers. A backward jump switches to per-cell assembly. The format adapters preserve count precision and expression
    provenance before constructing the matrix.
 2. **Select RNA and compute QC.** Count QC requires a raw count scale. `qc`
    selects `Gene Expression` features and reports the number of other feature
    rows excluded. Legacy two-column
    `genes.tsv` files are interpreted as RNA. Compute per-cell total counts,
    number of expressed genes and mitochondrial fraction. Mark mitochondrial
-   genes using `--mito-genes` or case-insensitive prefixes on IDs and symbols.
+   genes using an explicit gene list, then imported binary `var.mt` flags,
+   then case-insensitive prefixes on IDs and symbols.
 3. **Filter.** The default `simultaneous` order calculates cell and gene masks
    from the same input. With `cells-first`, the gene threshold uses retained
    cells. Preserve the relative order of both axes and aligned annotations,
@@ -45,25 +45,25 @@ With `KIRA_STATS=1`, stage timings go to stderr.
    independently, so a cell may contribute to more than one removal reason. The optional
    `--cell-qc-tsv` output lists every input RNA barcode in order, metrics before
    cell and gene filtering, and the corresponding cell filter decisions.
-   `--max-mt` ranges from zero to one.
+   `--max-mt` ranges from zero to one. The default drops empty libraries.
+   [Sample-aware QC](docs/ADVANCED_QC.md) describes the additional criteria.
 4. **Normalize.** Optionally scale each cell's counts to `--scale-factor` and
    apply natural-log `log1p`. An empty cell remains zero. The result retains the
    filtered counts when requested in the plan, aligned to the same CSC indices.
    The CLI requests retention for H5AD export. JSON-only normalization skips
    retaining a separate real-valued count buffer and releases integer counts
-   after using them. Normalization builds a replacement CSC matrix from the
-   same structure and commits it only after validation. A scale that causes
+   after using them. Normalization replaces only the value buffer after validation. A scale that causes
    a stored value to underflow to zero produces an error.
    Integer inputs preserve exact values for H5AD independently of the
    floating-point expression matrix. Provenance records the original count
    encoding and the active expression scale. Normalization rejects an
    already transformed matrix.
 5. **Select highly variable genes.** Normalization enables HVG by default.
-   `--no-hvg` disables it. `legacy-dispersion` (also accepted as `scanpy`) bins
-   genes by log mean and standardizes dispersions in log-normalized data.
-   `scanpy-seurat` implements the single-batch Seurat flavor of Scanpy 1.11.5.
-   `kira` ranks positive residuals of a tricube-weighted local regression.
-6. **Compute PCA.** With HVG and at least two retained cells, randomized PCA
+   `--no-hvg` disables it. The default is `scanpy-seurat`. Use
+   `legacy-dispersion` for historical results. The count-based `seurat-v3`
+   computation runs before normalization. See [HVG modes](docs/HVG.md)
+   for batch aggregation and numerical differences.
+6. **Compute PCA.** With normalized HVGs and at least two retained cells, randomized PCA
    applies the centered expression matrix through sparse products. The sketch
    width is bounded by the number of selected genes, the number of cells minus
    one, and the requested components plus oversampling. Record the requested
@@ -82,7 +82,8 @@ With `KIRA_STATS=1`, stage timings go to stderr.
 
 `markers` groups assigned cells and compares each group to another group or
 to the remaining assigned cells. Normalize explicitly where appropriate.
-The marker command uses the active expression scale and all genes, and
+Both statistical branches select a single feature type before analysis.
+The marker command uses the active expression scale and all selected features, and
 adjusts defined p-values over each contrast before output selection.
 See [marker discovery](docs/MARKERS.md) and [statistics](docs/STATISTICS.md).
 
@@ -95,7 +96,7 @@ See [pseudobulk](docs/PSEUDOBULK.md).
 
 Loading, filtering, normalization and basic QC scan the sparse entries.
 HVG moments include implicit zeros analytically. Kira's local regression
-evaluates a window per gene, so work grows quadratically in the number of
+evaluates a window per distinct mean, so work grows quadratically in the number of
 eligible genes at fixed span.
 
 PCA uses sparse products and thin SVD through faer. For `c` cells, `g` selected

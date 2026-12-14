@@ -69,6 +69,85 @@ fn kira_ranks_only_positive_residuals_with_tied_means() {
 }
 
 #[test]
+fn kira_evaluates_equal_mean_genes_against_the_same_trend() {
+    use kira_scg::hvg::kira::run_kira_hvg;
+
+    let variances = [2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 4.0, 4.0, 4.0, 4.0];
+    let first = run_kira_hvg(vec![1.0; 10], variances.to_vec(), 10).unwrap();
+    let second = run_kira_hvg(
+        vec![1.0; 10],
+        variances
+            .iter()
+            .copied()
+            .skip(1)
+            .chain([variances[0]])
+            .collect(),
+        10,
+    )
+    .unwrap();
+    let first_residuals = first.residuals.unwrap();
+    let second_residuals = second.residuals.unwrap();
+    assert!((f64::from(first_residuals[0]) - 2.0f64.ln() / 10.0).abs() < 1e-8);
+    for gene in 0..10 {
+        let permuted_gene = (gene + 9) % 10;
+        assert_eq!(first_residuals[gene], second_residuals[permuted_gene]);
+        assert_eq!(
+            first.highly_variable[gene],
+            second.highly_variable[permuted_gene]
+        );
+    }
+}
+
+#[test]
+fn legacy_dispersion_omits_constant_and_undetected_genes() {
+    use kira_scg::hvg::scanpy::run_scanpy_hvg;
+
+    let only_constants = run_scanpy_hvg(vec![1.0, 2.0, 0.0], vec![0.0; 3], 3, 2).unwrap();
+    assert_eq!(only_constants.highly_variable, [false, false, false]);
+    let variable = run_scanpy_hvg(vec![1.0, 1.0, 0.0], vec![0.0, 1.0, 0.0], 3, 2).unwrap();
+    assert_eq!(variable.highly_variable, [false, true, false]);
+    assert_eq!(variable.highly_variable_rank, [-1, 0, -1]);
+    let scores = variable.zscores.unwrap();
+    assert!(scores[0].is_nan() && scores[2].is_nan());
+    assert_eq!(scores[1], 0.0);
+}
+
+#[test]
+fn seurat_v3_raw_counts_uses_zero_observations_and_sample_variance() {
+    use kira_scg::hvg::{HVGMode, run_dataset_hvg};
+    use kira_scg::types::{Cell, CscInput, Dataset, Gene};
+
+    let dataset = Dataset::new_integer(
+        CscInput {
+            n_cells: 3,
+            n_genes: 2,
+            col_ptr: vec![0, 1, 2, 4],
+            row_idx: vec![1, 1, 0, 1],
+            values: vec![1, 1, 4, 1],
+        },
+        ["variable", "constant"]
+            .into_iter()
+            .map(|id| Gene {
+                id: id.into(),
+                name: id.into(),
+                kind: None,
+                is_mito: false,
+            })
+            .collect(),
+        ["a", "b", "c"]
+            .into_iter()
+            .map(|id| Cell { id: id.into() })
+            .collect(),
+    )
+    .unwrap();
+    let result = run_dataset_hvg(&dataset, HVGMode::SeuratV3, 2, 0, None).unwrap();
+    assert_eq!(result.highly_variable, [true, false]);
+    assert_eq!(result.means, [4.0 / 3.0, 1.0]);
+    assert_eq!(result.variances, [16.0 / 3.0, 0.0]);
+    assert_eq!(result.variances_norm.unwrap(), [1.0, 0.0]);
+}
+
+#[test]
 fn merged_moments_preserve_variance_near_a_large_offset() {
     use kira_scg::stats::Moments;
 

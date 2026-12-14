@@ -1,4 +1,4 @@
-use kira_scio::SoaCscMatrix;
+use crate::Matrix;
 use serde::Serialize;
 
 use crate::error::{Error, Result};
@@ -151,7 +151,7 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
         counts.truncate(next);
         counts
     });
-    let matrix = SoaCscMatrix::try_from_csc(old_cells.len(), new_n_genes, col_ptr, row_idx, values)
+    let matrix = Matrix::try_from_csc(old_cells.len(), new_n_genes, col_ptr, row_idx, values)
         .map_err(|error| Error::invalid(error.to_string()))?;
     let genes = genes
         .into_iter()

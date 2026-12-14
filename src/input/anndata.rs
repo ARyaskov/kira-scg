@@ -50,26 +50,86 @@ pub(super) fn load(path: &Path, options: InputOptions<'_>) -> Result<DatasetAndS
         }
     };
     let (barcodes, obs) = dataframe(&file.group("obs").map_err(hdf_error)?)?;
-    let (identifiers, var) = dataframe(&file.group(var_parent).map_err(hdf_error)?)?;
-    let genes = identifiers
+    let (identifiers, mut var) = dataframe(&file.group(var_parent).map_err(hdf_error)?)?;
+    // A QC export has already resolved its feature axis. A retained alternative
+    // identifier column must not override a user-selected ID on re-import.
+    let canonical_index = var_parent == "/var"
+        && file.link_exists("uns")
+        && file
+            .group("uns")
+            .map_err(hdf_error)?
+            .link_exists("kira_scg")
+        && file
+            .group("uns/kira_scg")
+            .map_err(hdf_error)?
+            .link_exists("feature_index_is_id")
+        && file
+            .dataset("uns/kira_scg/feature_index_is_id")
+            .and_then(|d| d.read_scalar::<bool>())
+            .map_err(hdf_error)?;
+    let id_column = options.gene_id_column.or_else(|| {
+        if canonical_index {
+            return None;
+        }
+        ["gene_ids", "gene_id"]
+            .into_iter()
+            .find(|key| var.column(key).is_some())
+    });
+    let symbol_column = options.gene_symbol_column.or_else(|| {
+        ["gene_name", "gene_symbols", "gene_symbol", "feature_name"]
+            .into_iter()
+            .find(|key| var.column(key).is_some())
+    });
+    for key in [id_column, symbol_column].into_iter().flatten() {
+        var.categorize(key)?;
+    }
+    let type_column = ["feature_type", "feature_types"]
+        .into_iter()
+        .find(|key| var.column(key).is_some());
+    let mut ids = HashSet::new();
+    let mut genes = Vec::with_capacity(identifiers.len());
+    for (row, index) in identifiers.iter().enumerate() {
+        let resolve = |key: Option<&str>| match key {
+            Some(key) => categorical_at(&var, key, row).ok_or_else(|| {
+                Error::invalid(format!("empty feature annotation {key} at {index}"))
+            }),
+            None => Ok(index.as_str()),
+        };
+        let id = resolve(id_column)?;
+        let name = resolve(symbol_column)?;
+        let kind = match type_column {
+            Some(key) => resolve(Some(key))?,
+            None => RNA_FEATURE_TYPE,
+        };
+        if !ids.insert((kind, id)) {
+            return Err(Error::invalid(format!(
+                "duplicate feature ID {id} within {kind}"
+            )));
+        }
+        let mut gene = make_gene(id, name, kind);
+        if let Some(flag) = var.binary_flag("mt", row) {
+            gene.is_mito = gene.is_rna() && flag;
+        }
+        genes.push(gene);
+    }
+    if genes
         .iter()
-        .enumerate()
-        .map(|(row, id)| {
-            let name = categorical_at(&var, "gene_name", row)
-                .or_else(|| categorical_at(&var, "feature_name", row))
-                .unwrap_or(id);
-            let kind = categorical_at(&var, "feature_type", row)
-                .or_else(|| categorical_at(&var, "feature_types", row))
-                .unwrap_or(RNA_FEATURE_TYPE);
-            let mut gene = make_gene(id, name, kind);
-            if let Some(Column::Numeric(flags)) = var.column("mt")
-                && matches!(flags[row], 0.0 | 1.0)
-            {
-                gene.is_mito = gene.is_rna() && flags[row] == 1.0;
-            }
-            gene
-        })
-        .collect();
+        .zip(&identifiers)
+        .any(|(gene, index)| gene.id.as_ref() != index)
+    {
+        let key = "kira_original_index";
+        if var.column(key).is_some() {
+            return Err(Error::invalid(
+                "reserved var column kira_original_index already exists",
+            ));
+        }
+        var.insert(
+            key.into(),
+            Column::Categorical(Categorical::from_values(
+                &identifiers.iter().cloned().map(Some).collect::<Vec<_>>(),
+            )?),
+        )?;
+    }
     let cells = barcodes
         .into_iter()
         .map(|id| Cell { id: id.into() })
@@ -92,7 +152,31 @@ pub(super) fn load(path: &Path, options: InputOptions<'_>) -> Result<DatasetAndS
         |entries: &[(u32, u64)]| sum_integer_counts(entries.iter().map(|&(_, value)| value));
     let combine_real =
         |entries: &[(u32, f32)]| sum_real_counts(entries.iter().map(|&(_, value)| value));
+    if options.coerce_integral_counts
+        && (!scale.is_raw() || !matches!(dtype, TypeDescriptor::Float(_)))
+    {
+        return Err(Error::invalid(
+            "--coerce-integral-counts requires floating point raw counts",
+        ));
+    }
     let mut dataset = match dtype {
+        TypeDescriptor::Float(size) if options.coerce_integral_counts => {
+            let limit = if size == FloatSize::U4 {
+                16777216.0
+            } else {
+                9007199254740992.0
+            };
+            let counts = matrix.read(|value: f64| {
+                if !(0.0..limit).contains(&value) || value.fract() != 0.0 {
+                    return Err(Error::invalid("raw counts must be nonnegative exact integers below the source precision boundary"));
+                }
+                Ok(value as u64)
+            }, combine_integer)?;
+            let mut dataset =
+                Dataset::from_integer_csc(counts, genes, cells, ExpressionScale::RawIntegerCounts)?;
+            dataset.mark_coerced_counts(size == FloatSize::U4);
+            dataset
+        }
         TypeDescriptor::Integer(_) => {
             let counts = matrix.read(
                 |value: i64| {
@@ -460,19 +544,23 @@ fn dataframe(group: &Group) -> Result<(Vec<String>, CellMetadata)> {
 
 fn read_array_column(data: &H5Dataset) -> Result<Column> {
     match descriptor(data)? {
-        TypeDescriptor::Integer(_) | TypeDescriptor::Unsigned(_) | TypeDescriptor::Float(_) => {
+        kind @ (TypeDescriptor::Integer(_)
+        | TypeDescriptor::Unsigned(_)
+        | TypeDescriptor::Float(_)
+        | TypeDescriptor::Boolean) => {
             require_encoding(data, "array", "0.2.0")?;
-            Ok(Column::Numeric(data.read_raw::<f64>().map_err(hdf_error)?))
-        }
-        TypeDescriptor::Boolean => {
-            require_encoding(data, "array", "0.2.0")?;
-            Ok(Column::Numeric(
-                data.read_raw::<bool>()
-                    .map_err(hdf_error)?
-                    .into_iter()
-                    .map(|v| f64::from(u8::from(v)))
-                    .collect(),
-            ))
+            Ok(match kind {
+                TypeDescriptor::Integer(_) => {
+                    Column::Integer(data.read_raw::<i64>().map_err(hdf_error)?)
+                }
+                TypeDescriptor::Unsigned(_) => {
+                    Column::Unsigned(data.read_raw::<u64>().map_err(hdf_error)?)
+                }
+                TypeDescriptor::Boolean => {
+                    Column::Boolean(data.read_raw::<bool>().map_err(hdf_error)?)
+                }
+                _ => Column::Numeric(data.read_raw::<f64>().map_err(hdf_error)?),
+            })
         }
         _ => {
             require_encoding(data, "string-array", "0.2.0")?;
@@ -546,19 +634,18 @@ fn read_encoded_column(group: &Group) -> Result<Column> {
                         .collect::<Vec<_>>();
                     Ok(Column::Categorical(Categorical::from_values(&values)?))
                 }
-                _ => {
-                    let Column::Numeric(mut values) = read_array_column(&values)? else {
-                        return Err(Error::invalid(
-                            "H5AD nullable numeric column has non-numeric values",
-                        ));
-                    };
-                    for (value, missing) in values.iter_mut().zip(mask) {
-                        if missing {
-                            *value = f64::NAN;
-                        }
+                _ => match (kind.as_str(), read_array_column(&values)?) {
+                    ("nullable-integer", Column::Integer(v)) => {
+                        Ok(Column::NullableInteger(v, mask))
                     }
-                    Ok(Column::Numeric(values))
-                }
+                    ("nullable-integer", Column::Unsigned(v)) => {
+                        Ok(Column::NullableUnsigned(v, mask))
+                    }
+                    ("nullable-boolean", Column::Boolean(v)) => {
+                        Ok(Column::NullableBoolean(v, mask))
+                    }
+                    _ => Err(Error::invalid("unexpected nullable annotation data type")),
+                },
             }
         }
         _ => Err(Error::invalid(format!(
