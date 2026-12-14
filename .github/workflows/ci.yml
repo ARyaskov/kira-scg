@@ -28,7 +28,7 @@ jobs:
     name: Lint (fmt + clippy)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust 1.100.0 with rustfmt and clippy
         uses: dtolnay/rust-toolchain@1.100.0
@@ -51,7 +51,7 @@ jobs:
     needs: lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: clippy
@@ -84,7 +84,7 @@ jobs:
           - os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@1.100.0
@@ -125,13 +125,13 @@ jobs:
     needs: lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust 1.100.0
         uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Install Node.js (for normalize-summary.mjs)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -148,7 +148,7 @@ jobs:
           KIRA_SCG_BIN: ./target/release/kira-scg
         run: bash ./scripts/verify-golden.sh
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -156,6 +156,10 @@ jobs:
         run: |
           python -m pip install -r tests/requirements-interop.txt
           python tests/h5ad_interop.py ./target/release/kira-scg
+          python tests/advanced_qc.py ./target/release/kira-scg
+          python tests/scientific_interop.py ./target/release/kira-scg
+          python tests/convert_interop.py ./target/release/kira-scg
+          python tests/hvg_batch.py ./target/release/kira-scg
           python tests/hvg_scanpy.py ./target/release/kira-scg
           python tests/input_10x.py ./target/release/kira-scg
           python tests/pca_interop.py ./target/release/kira-scg
@@ -174,4 +178,5 @@ jobs:
             BiocManager::install(c("zellkonverter", "rhdf5", "HDF5Array"), ask = FALSE, update = FALSE)
           '
           Rscript tests/h5ad_interop.R ./target/release/kira-scg
+          Rscript tests/hvg_seurat.R ./target/release/kira-scg
           Rscript tests/markers_interop.R ./target/release/kira-scg
