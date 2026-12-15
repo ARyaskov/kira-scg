@@ -21,6 +21,7 @@ pub mod pipeline;
 pub mod pseudobulk;
 pub mod qc;
 pub mod scale;
+pub mod sct;
 pub mod simd;
 pub mod stats;
 pub mod types;

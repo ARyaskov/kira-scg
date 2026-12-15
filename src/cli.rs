@@ -20,6 +20,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Fit depth-offset negative binomial models and export Pearson residuals.
+    Sct(crate::sct::Args),
     #[command(flatten)]
     Geometry(crate::geometry_cli::Geometry),
     /// Analyze raw counts using sequential QC, PCA, graphs, clustering and embeddings.
