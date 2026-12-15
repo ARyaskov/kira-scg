@@ -23,10 +23,14 @@ mod markers_command;
 #[path = "commands/pseudobulk.rs"]
 mod pseudobulk_command;
 
+#[path = "commands/analyze.rs"]
+mod analyze_command;
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Analyze(args) => analyze_command::run(*args)?,
         Command::Markers(args) => markers_command::run(args)?,
         Command::Pseudobulk(args) => pseudobulk_command::run(args)?,
         Command::Load {

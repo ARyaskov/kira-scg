@@ -781,3 +781,102 @@ fn prefixed_mex_does_not_use_unprefixed_barcodes() {
             .ends_with("sample_barcodes.tsv")
     );
 }
+
+#[test]
+fn mex_integer_override_parses_original_text_without_rounding() {
+    let dir = scratch();
+    fs::write(dir.join("features.tsv"), "x\tx\tGene Expression\n").unwrap();
+    fs::write(dir.join("barcodes.tsv"), "a\n").unwrap();
+    for (value, ok) in [("16777217", true), ("1.0000000001", false)] {
+        fs::write(
+            dir.join("matrix.mtx"),
+            format!("%%MatrixMarket matrix coordinate real general\n1 1 1\n1 1 {value}\n"),
+        )
+        .unwrap();
+        let result = kira_scg::input::load_with_options(
+            &dir,
+            kira_scg::input::InputOptions {
+                coerce_integral_counts: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.is_ok(), ok);
+        if ok {
+            assert_eq!(
+                result.unwrap().dataset.integer_counts().unwrap(),
+                [16777217]
+            );
+        }
+    }
+}
+#[test]
+fn analysis_config_replays_and_rejects_invalid_ranges() {
+    let dir = scratch();
+    let mut base = cli();
+    base.args(["analyze", "--input", "tests/fixtures/clean_10x", "--out"])
+        .arg(dir.join("first"))
+        .args([
+            "--initial-min-cells",
+            "1",
+            "--initial-min-genes",
+            "0",
+            "--min-genes-exclusive",
+            "0",
+            "--max-mt-exclusive",
+            "1",
+            "--neighbors",
+            "2",
+            "--pca-components",
+            "2",
+            "--dims",
+            "1:2",
+            "--umap-neighbors",
+            "3",
+            "--seed",
+            "77",
+            "--no-h5ad",
+        ]);
+    let out = base.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!base.status().unwrap().success());
+    let cfg = dir.join("first/config.json");
+    let mut replay = cli();
+    replay
+        .args(["analyze", "--input", "tests/fixtures/clean_10x", "--config"])
+        .arg(&cfg)
+        .arg("--out")
+        .arg(dir.join("again"));
+    assert!(replay.status().unwrap().success());
+    for path in [
+        "config.json",
+        "pca/embeddings.tsv",
+        "clustering/clusters.tsv",
+        "embedding/umap.tsv",
+    ] {
+        assert_eq!(
+            fs::read(dir.join("first").join(path)).unwrap(),
+            fs::read(dir.join("again").join(path)).unwrap()
+        );
+    }
+    let bad = cli()
+        .args([
+            "analyze",
+            "--input",
+            "tests/fixtures/clean_10x",
+            "--dims",
+            "0:2",
+            "--out",
+        ])
+        .arg(dir.join("bad"))
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(!dir.join("bad").exists());
+    let partial = kira_scg::analysis::Config::from_json(br#"{"neighbors":{"k":7}}"#).unwrap();
+    assert_eq!(partial.neighbors.k, 7);
+    assert!(partial.neighbors.include_self);
+}

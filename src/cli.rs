@@ -20,6 +20,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Analyze raw counts using sequential QC, PCA, graphs, clustering and embeddings.
+    Analyze(Box<AnalyzeArgs>),
     Load {
         #[arg(long)]
         input: PathBuf,
@@ -362,4 +364,90 @@ pub enum HvgModeCli {
     #[value(name = "seurat-v3")]
     SeuratV3,
     Kira,
+}
+
+#[derive(Debug, Args)]
+pub struct AnalyzeArgs {
+    /// Render the plot collection as SVG, PNG or both.
+    #[cfg(feature = "plots")]
+    #[arg(long,value_parser=["all","svg","png"])]
+    pub plots: Option<String>,
+    #[arg(long)]
+    pub input: PathBuf,
+    #[command(flatten)]
+    pub expression: ExpressionArgs,
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Resolved JSON configuration. Explicit command line settings take precedence.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    #[arg(long)]
+    pub metadata: Option<PathBuf>,
+    #[arg(long, value_delimiter = ',')]
+    pub numeric: Vec<String>,
+    #[arg(long)]
+    pub features_first: bool,
+    #[arg(long)]
+    pub initial_min_cells: Option<u32>,
+    #[arg(long)]
+    pub initial_min_genes: Option<u32>,
+    #[arg(long)]
+    pub min_genes_exclusive: Option<u32>,
+    #[arg(long)]
+    pub max_genes_exclusive: Option<u32>,
+    #[arg(long)]
+    pub max_mt_exclusive: Option<f64>,
+    #[arg(long)]
+    pub scale_factor: Option<f32>,
+    #[arg(long)]
+    pub hvg_top: Option<usize>,
+    #[arg(long)]
+    pub scale_max: Option<f64>,
+    #[arg(long, value_delimiter = ',')]
+    pub regress: Vec<String>,
+    #[arg(long)]
+    pub pca_components: Option<usize>,
+    /// One-based inclusive PC range, for example 1:10.
+    #[arg(long)]
+    pub dims: Option<String>,
+    #[arg(long)]
+    pub neighbors: Option<usize>,
+    #[arg(long)]
+    pub neighbor_method: Option<crate::neighbors::NeighborMethod>,
+    #[arg(long)]
+    pub metric: Option<crate::neighbors::Metric>,
+    #[arg(long)]
+    pub snn_prune: Option<f64>,
+    #[arg(long)]
+    pub cluster_method: Option<crate::clustering::ClusterMethod>,
+    #[arg(long)]
+    pub resolution: Option<f64>,
+    #[arg(long)]
+    pub random_starts: Option<usize>,
+    #[arg(long)]
+    pub umap_neighbors: Option<usize>,
+    #[arg(long)]
+    pub umap_min_dist: Option<f64>,
+    #[arg(long)]
+    pub umap_metric: Option<crate::neighbors::Metric>,
+    #[arg(long)]
+    pub no_umap: bool,
+    #[arg(long)]
+    pub tsne: bool,
+    #[arg(long)]
+    pub no_markers: bool,
+    #[arg(long)]
+    pub marker_direction: Option<Direction>,
+    #[arg(long)]
+    pub marker_adjust_method: Option<Adjustment>,
+    #[arg(long)]
+    pub signatures: Option<PathBuf>,
+    #[arg(long)]
+    pub no_h5ad: bool,
+    #[arg(long)]
+    pub no_tables: bool,
+    #[arg(long)]
+    pub threads: Option<usize>,
+    #[arg(long)]
+    pub seed: Option<u64>,
 }

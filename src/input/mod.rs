@@ -129,10 +129,10 @@ pub fn load_with_options(path: &Path, options: InputOptions<'_>) -> Result<Datas
         || options.expression_scale.is_some()
         || options.gene_id_column.is_some()
         || options.gene_symbol_column.is_some()
-        || options.coerce_integral_counts
+        || (options.coerce_integral_counts && path.is_file())
     {
         return Err(Error::invalid(
-            "layer and expression scale options require AnnData H5AD input, as do column overrides and count coercion",
+            "layer and expression scale options require AnnData H5AD input, as do column overrides. Count coercion requires H5AD or MEX",
         ));
     }
     if path.is_file() {
@@ -144,7 +144,7 @@ pub fn load_with_options(path: &Path, options: InputOptions<'_>) -> Result<Datas
             path: path.to_path_buf(),
         });
     }
-    load_10x_dir(path)
+    load_mex(path, options.coerce_integral_counts)
 }
 
 fn open_maybe_gz(path: &Path) -> Result<impl BufRead + use<>> {
@@ -172,6 +172,10 @@ fn matches_mex_prefix(path: &Path, prefix: Option<&str>, base: &str) -> bool {
 }
 
 pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
+    load_mex(path, false)
+}
+
+fn load_mex(path: &Path, require_integer_tokens: bool) -> Result<DatasetAndSummary> {
     let paths = discover(path).map_err(|error| Error::scio(path, error))?;
     let prefix = paths.prefix.as_deref();
     if !matches_mex_prefix(&paths.matrix, prefix, "matrix.mtx") {
@@ -227,7 +231,9 @@ pub fn load_10x_dir(path: &Path) -> Result<DatasetAndSummary> {
         ));
     }
     validate_axes(&genes, &cells)?;
-    let dataset = if integer {
+    // When requested, parse integer literals directly even under a real
+    // banner. Never round through f32 or accept fractional input.
+    let dataset = if integer || require_integer_tokens {
         let counts = read_matrix_market_entries(
             &paths.matrix,
             &mut reader,
