@@ -132,10 +132,15 @@ dropped. Individual public stage APIs allow earlier release.
   Edit the TSV or provide a JSON array with the same fields. Set signed
   weights explicitly. A marker contributes its weight times the square
   root of detection times positive relative enrichment over other cells.
-  Normalize by the sum of absolute signature weights. The best candidate
+  Hierarchical scoring also multiplies by the ratio of the current mean
+  to the peak group mean of that marker. This discounts shared markers
+  outside their strongest group without requiring specific marker names.
+  Divide by the sum of absolute weights, including missing markers.
+  The best candidate
   must clear evidence, score and margin thresholds. Inspect support,
   conflicting and missing genes, the runner-up score and abstentions.
-  Scores are uncalibrated. Parent labels provide one level of grouping.
+  The [annotation guide](ANNOTATION.md) describes recursive selection,
+  held-out confidence calibration and explicit abstention.
   Use `evidence.rename` for manual overrides. Unique labels passed to
   `annotation::score` give per-cell scores.
 - [Plots](PLOTS.md) render SVG and PNG without a display. Sampling applies
