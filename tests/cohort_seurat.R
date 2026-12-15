@@ -57,13 +57,18 @@ if (mode == "sct") {
                           score=pred$prediction.score.max), "predictions.tsv")
 } else {
     initial <- endsWith(mode, "-initial")
-    mode <- sub("-initial$", "", mode)
+    moderate <- endsWith(mode, "-moderate")
+    mode <- sub("-(initial|moderate)$", "", mode)
     stopifnot(mode %in% c("pbmc3k","pbmc10k","pbmc68k"))
     obj <- CreateSeuratObject(counts, min.cells=3, min.features=200)
     mt <- intersect(rownames(obj),features[[1]][startsWith(features[[2]],"MT-")])
     stopifnot(length(mt)>0)
     obj[["percent.mt"]] <- PercentageFeatureSet(obj, features=mt)
-    if (!initial) obj <- subset(obj,subset=nFeature_RNA>200 & nFeature_RNA<2500 & percent.mt<5)
+    if (moderate) {
+        obj <- subset(obj, subset=nFeature_RNA>200 & nFeature_RNA<5000 & percent.mt<10)
+    } else if (!initial) {
+        obj <- subset(obj, subset=nFeature_RNA>200 & nFeature_RNA<2500 & percent.mt<5)
+    }
     obj <- FindVariableFeatures(NormalizeData(obj,verbose=FALSE),nfeatures=2000,verbose=FALSE)
     obj <- RunPCA(ScaleData(obj,verbose=FALSE),npcs=50,verbose=FALSE)
     obj <- FindNeighbors(obj,dims=1:10,verbose=FALSE)
@@ -72,7 +77,7 @@ if (mode == "sct") {
                           genes=obj$nFeature_RNA,mt=obj$percent.mt), "groups.tsv")
     writeLines(VariableFeatures(obj),file.path(out,"variable.txt"))
     writeLines(rownames(obj),file.path(out,"genes.txt"))
-    if (!initial && mode=="pbmc3k") {
+    if (!moderate && !initial && mode=="pbmc3k") {
         obj <- RunUMAP(obj,dims=1:10,verbose=FALSE)
         save_table(data.frame(id=colnames(obj),Embeddings(obj,"umap")), "umap.tsv")
         contrast <- FindMarkers(obj,ident.1=5,ident.2=c(0,3),verbose=FALSE)

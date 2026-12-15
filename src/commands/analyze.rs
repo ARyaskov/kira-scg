@@ -88,6 +88,9 @@ pub(super) fn configuration(args: &AnalyzeArgs) -> Result<Config> {
     if let Some(v) = args.resolution {
         c.clustering.resolution = v
     }
+    if args.stable_clustering {
+        c.stable_clustering = true;
+    }
     if let Some(v) = args.random_starts {
         c.clustering.random_starts = v
     }

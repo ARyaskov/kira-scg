@@ -1,4 +1,5 @@
 //! Multilevel modularity and constant Potts community detection.
+pub(crate) mod consensus;
 use std::collections::BTreeMap;
 
 use rand::{Rng, SeedableRng, seq::SliceRandom};
@@ -75,6 +76,11 @@ pub struct ClusteringResult {
     pub levels: usize,
     pub converged: bool,
     pub starts: Vec<StartDiagnostics>,
+    /// Zero-based index of the returned start.
+    pub selected_start: usize,
+    /// Mean adjusted Rand agreement of each start with the QC perturbations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_agreement: Option<Vec<f64>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -246,6 +252,16 @@ pub fn cluster(
     cfg: &ClusteringConfig,
     initial: Option<&[u32]>,
 ) -> Result<ClusteringResult> {
+    cluster_with_selection(graph, cfg, initial, None)
+}
+
+/// Score full-graph starts against independent QC perturbations when requested.
+pub(crate) fn cluster_with_selection(
+    graph: &WeightedGraph,
+    cfg: &ClusteringConfig,
+    initial: Option<&[u32]>,
+    mut stability: Option<&mut consensus::Stability>,
+) -> Result<ClusteringResult> {
     if !graph.is_symmetric() {
         return Err(Error::invalid(
             "clustering requires symmetric graph weights",
@@ -308,7 +324,13 @@ pub fn cluster(
     starts
         .try_reserve_exact(cfg.random_starts)
         .map_err(|_| Error::invalid("cannot allocate clustering start diagnostics"))?;
-    let mut best: Option<(Vec<usize>, StartDiagnostics)> = None;
+    let mut best: Option<(Vec<usize>, usize)> = None;
+    let mut mean_agreement = stability.as_ref().map(|_| Vec::new());
+    if let Some(values) = &mut mean_agreement {
+        values
+            .try_reserve_exact(cfg.random_starts)
+            .map_err(|_| Error::invalid("cannot allocate stability diagnostics"))?;
+    }
     let mut schedule = serial.then(|| SerialSchedule::new(cfg.seed));
     for start in 0..cfg.random_starts {
         let seed = if serial {
@@ -355,17 +377,27 @@ pub fn cluster(
             levels,
             converged,
         };
-        if best.as_ref().is_none_or(|(previous, result)| {
+        if let (Some(probes), Some(values)) = (&mut stability, &mut mean_agreement) {
+            values.push(probes.agreement(&labels));
+        }
+        if best.as_ref().is_none_or(|(previous, index)| {
+            if let Some(values) = &mean_agreement
+                && values[start] != values[*index]
+            {
+                return values[start] > values[*index];
+            }
+            let result: &StartDiagnostics = &starts[*index];
             summary.objective_value > result.objective_value
                 || (!serial
                     && summary.objective_value == result.objective_value
                     && labels < *previous)
         }) {
-            best = Some((labels, summary.clone()));
+            best = Some((labels, start));
         }
         starts.push(summary);
     }
-    let (labels, summary) = best.expect("at least one start was validated");
+    let (labels, selected_start) = best.expect("at least one start was validated");
+    let summary = &starts[selected_start];
     let mut cluster_sizes = vec![0; labels.iter().copied().max().map_or(0, |i| i + 1)];
     for &label in &labels {
         cluster_sizes[label] += 1;
@@ -381,6 +413,8 @@ pub fn cluster(
         levels: summary.levels,
         converged: summary.converged,
         starts,
+        selected_start,
+        mean_agreement,
     })
 }
 

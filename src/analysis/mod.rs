@@ -1,6 +1,7 @@
 //! Single-load, cell-aligned analysis. All indices in this module are zero-based.
 pub mod checkpoint;
 mod output;
+mod stability;
 use crate::{
     Error, Result,
     annotation::{self, AnnotationResult, Evidence, Signature},
@@ -55,6 +56,8 @@ pub struct Config {
     pub prune: f64,
     pub loops: bool,
     pub clustering: ClusteringConfig,
+    /// Select a full partition by agreement after perturbing cell QC.
+    pub stable_clustering: bool,
     pub additional_resolutions: Vec<f64>,
     pub umap: Option<UmapConfig>,
     pub umap_metric: Metric,
@@ -106,6 +109,7 @@ impl Default for Config {
             },
             prune: 1. / 15.,
             loops: true,
+            stable_clustering: false,
             clustering: ClusteringConfig {
                 method: ClusterMethod::SeuratLouvain,
                 resolution: 0.5,
@@ -233,6 +237,11 @@ pub fn preprocess(data: Dataset, cfg: &Config) -> Result<(QcResult, FilterReport
             "QC must leave at least two nonempty cells and one feature; review thresholds",
         ));
     }
+    let result = normalize_retained(data, cfg)?;
+    Ok((result, report))
+}
+
+fn normalize_retained(data: Dataset, cfg: &Config) -> Result<QcResult> {
     let plan = PipelinePlan {
         qc: FilterConfig {
             min_genes_per_cell: 0,
@@ -254,8 +263,7 @@ pub fn preprocess(data: Dataset, cfg: &Config) -> Result<(QcResult, FilterReport
         }),
         pca: None,
     };
-    let result = pipeline::run(data, &plan)?;
-    Ok((result, report))
+    pipeline::run(data, &plan)
 }
 
 fn selected(q: &QcResult, c: &Config) -> Result<Vec<usize>> {
@@ -495,14 +503,16 @@ fn analyze(
     for res in std::iter::once(config.clustering.resolution)
         .chain(config.additional_resolutions.iter().copied())
     {
-        let r = clustering::cluster(
-            &snn,
-            &ClusteringConfig {
-                resolution: res,
-                ..config.clustering
-            },
-            None,
-        )?;
+        let cfg = ClusteringConfig {
+            resolution: res,
+            ..config.clustering
+        };
+        let mut probes = if config.stable_clustering && cfg.random_starts > 1 {
+            stability::perturb(&qc, &config, &cfg)?
+        } else {
+            None
+        };
+        let r = clustering::cluster_with_selection(&snn, &cfg, None, probes.as_mut())?;
         let key = if clusters.is_empty() {
             config.cluster_key().into()
         } else {

@@ -202,3 +202,77 @@ fn validates_persisted_pca_and_renders_readback_plots() {
         assert!(f.directory.join("figures/pca.svg").is_file());
     }
 }
+
+#[test]
+fn stability_uses_only_qc_probes_and_keeps_the_complete_cell_axis() {
+    let fixture = Fixture::new();
+    let input = fixture.directory.join("counts");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("genes.tsv"), "x\tG1\ny\tG2\nz\tG3\n").unwrap();
+    let config = fixture.directory.join("config.json");
+    fs::write(&config,r#"{"feature_ids":["x","y","z"],"components":2,"neighbors":{"k":4,"dimensions":[0,1]},"filter":{"initial_min_genes":1,"initial_min_cells":1,"min_genes":0,"max_mt":1.0}}"#).unwrap();
+    for n in [12, 40] {
+        let mut matrix = format!(
+            "%%MatrixMarket matrix coordinate integer general\n3 {n} {}\n",
+            3 * n
+        );
+        let mut ids = String::new();
+        for i in 1..=n {
+            ids.push_str(&format!("cell{i}\n"));
+            for gene in 1..=3 {
+                let count = 1 + (gene * i) % 7 + if gene == 1 + i % 3 { 3 * i } else { 0 };
+                matrix.push_str(&format!("{gene} {i} {count}\n"));
+            }
+        }
+        fs::write(input.join("barcodes.tsv"), &ids).unwrap();
+        fs::write(input.join("matrix.mtx"), matrix).unwrap();
+        let dest = format!("run{n}");
+        fixture.run(
+            "analyze",
+            &input,
+            &dest,
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "--stable-clustering",
+                "--random-starts",
+                "3",
+                "--no-markers",
+                "--no-h5ad",
+                "--no-umap",
+            ],
+        );
+        let root = fixture.directory.join(dest);
+        let summary: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("clustering/summary.json")).unwrap())
+                .unwrap();
+        let item = &summary[0];
+        let chosen = item["selected_start"].as_u64().unwrap() as usize;
+        let starts = item["starts"].as_array().unwrap();
+        let metric = if n == 12 {
+            assert!(item.get("mean_agreement").is_none());
+            starts
+                .iter()
+                .map(|x| x["objective_value"].as_f64().unwrap())
+                .collect::<Vec<_>>()
+        } else {
+            item["mean_agreement"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap())
+                .collect()
+        };
+        assert_eq!(metric.len(), 3);
+        assert!(metric.iter().all(|&x| x <= metric[chosen]));
+        assert_eq!(item["objective_value"], starts[chosen]["objective_value"]);
+        let clusters = fs::read_to_string(root.join("clustering/clusters.tsv")).unwrap();
+        assert!(
+            clusters
+                .lines()
+                .skip(1)
+                .map(|line| line.split_once('\t').unwrap().0)
+                .eq(ids.lines())
+        );
+    }
+}

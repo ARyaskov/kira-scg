@@ -11,7 +11,7 @@ use crate::{Error, Result};
 const MISSING_GROUP: u32 = u32::MAX;
 
 /// AnnData-compatible codes use -1 for missing values.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Categorical {
     categories: Vec<String>,
     codes: Vec<i32>,
@@ -127,7 +127,7 @@ pub enum ConflictPolicy {
     Rename,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Column {
     Integer(Vec<i64>),
     NullableInteger(Vec<i64>, Vec<bool>),

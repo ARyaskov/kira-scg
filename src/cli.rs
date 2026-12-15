@@ -454,6 +454,9 @@ pub struct AnalyzeArgs {
     pub resolution: Option<f64>,
     #[arg(long)]
     pub random_starts: Option<usize>,
+    /// Select a full-data clustering start by agreement under QC perturbations.
+    #[arg(long)]
+    pub stable_clustering: bool,
     #[arg(long)]
     pub umap_neighbors: Option<usize>,
     #[arg(long)]

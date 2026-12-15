@@ -90,6 +90,7 @@ fn check_args(args: &AnalyzeArgs, stage: Stage) -> Result<()> {
         || args.cluster_method.is_some()
         || args.resolution.is_some()
         || args.random_starts.is_some()
+        || args.stable_clustering
         || args.umap_neighbors.is_some()
         || args.umap_min_dist.is_some()
         || args.umap_metric.is_some()

@@ -112,6 +112,8 @@ dropped. Individual public stage APIs allow earlier release.
   1/15, and ten serial `seurat-louvain` starts at resolution 0.5. The
   optimizer excludes the input diagonal from modularity. Additional resolutions
   share a graph. The first partition supplies markers and labels.
+  Use [`--stable-clustering`](STABILITY.md) to choose a start by agreement
+  after perturbing cell filters. The default maximizes the graph objective.
 - [Embeddings](EMBEDDING.md) use a separate cosine neighborhood of size
   30 for UMAP, spectral initialization, minimum distance 0.3 and 500 epochs.
   Set `umap` to null to skip. Optional t-SNE operates on selected PC scores.
