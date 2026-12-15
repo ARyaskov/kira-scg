@@ -1,0 +1,32 @@
+label	gene	weight	min_evidence	parent	species	source
+Naive CD4 T cells	IL7R	1	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Naive CD4 T cells	CCR7	1	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Naive CD4 T cells	LEF1	1	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Naive CD4 T cells	S100A4	-0.5	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Naive CD4 T cells	CD8A	-0.5	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Memory CD4 T cells	IL7R	1	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Memory CD4 T cells	S100A4	1	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Memory CD4 T cells	CCR7	-0.5	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Memory CD4 T cells	CD8A	-0.5	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+CD8 T cells	CD8A	1	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+CD8 T cells	CD8B	1	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+CD8 T cells	CD3E	1	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+CD8 T cells	GNLY	-0.5	2	T cells	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+B cells	MS4A1	1	2	Lymphoid	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+B cells	CD79A	1	2	Lymphoid	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+B cells	CD3E	-0.5	2	Lymphoid	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+NK cells	NKG7	1	2	Lymphoid	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+NK cells	GNLY	1	2	Lymphoid	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+NK cells	CD3E	-0.5	2	Lymphoid	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+CD14-positive monocytes	CD14	1	2	Monocytes	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+CD14-positive monocytes	LYZ	1	2	Monocytes	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+CD14-positive monocytes	FCGR3A	-0.5	2	Monocytes	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+FCGR3A-positive monocytes	FCGR3A	1	2	Monocytes	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+FCGR3A-positive monocytes	MS4A7	1	2	Monocytes	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+FCGR3A-positive monocytes	CD14	-0.5	2	Monocytes	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Dendritic cells	FCER1A	1	2	Myeloid	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Dendritic cells	CST3	1	2	Myeloid	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Dendritic cells	CD14	-0.5	2	Myeloid	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Platelets	PPBP	1	2	Megakaryocytic	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Platelets	PF4	1	2	Megakaryocytic	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
+Platelets	CD3E	-0.5	2	Megakaryocytic	human	https://satijalab.org/seurat/articles/pbmc3k_tutorial
