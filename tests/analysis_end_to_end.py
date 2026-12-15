@@ -1,7 +1,9 @@
 """Independent PBMC3k pipeline with Scanpy VST, LAPACK, SciPy and NetworkX."""
+import argparse
 import csv
 import json
-import sys
+import os
+import tempfile
 from pathlib import Path
 
 from analysis_reference import independent_counts
@@ -36,6 +38,12 @@ def partition(counts):
     snn.data[snn.data < 1/15] = 0
     snn.eliminate_zeros()
     snn.setdiag(0.5)
+    runs, best = optimize(snn)
+    return runs[best][1], data.X, runs, best, snn
+
+
+def optimize(snn):
+    size = snn.shape[0]
     graph = nx.from_scipy_sparse_array(snn)
     # Match the ten starts on the Rust side. Select exclusively by the
     # objective before reading any observed labels. Keep the first start
@@ -48,7 +56,7 @@ def partition(counts):
             groups[list(members)] = number
         runs.append((nx.community.modularity(graph, communities, resolution=0.5), groups))
     best = max(range(len(runs)), key=lambda i: runs[i][0])
-    return runs[best][1], data.X, runs, best
+    return runs, best
 
 
 def markers(x, groups, genes):
@@ -77,9 +85,9 @@ def markers(x, groups, genes):
     return [set(genes[np.argsort(-z, kind="stable")[:20]]) for z in np.hstack(results)]
 
 
-def compare(mex, root):
+def compare(mex, root, cross_graph=False):
     counts, genes, cells, _ = independent_counts(mex)
-    reference, norm, runs, best = partition(counts)
+    reference, norm, runs, best, snn = partition(counts)
     expected = markers(norm, reference, genes)
     with (root / "clustering/clusters.tsv").open() as file:
         rows = list(csv.reader(file, delimiter="\t"))[1:]
@@ -102,6 +110,44 @@ def compare(mex, root):
                   reference_sizes=np.bincount(reference).tolist(),
                   overlap_by_reference_cluster=overlap, mean_top20_overlap=float(np.mean(overlap)),
                   contingency=cross.tolist())
+    # Compare independent references after selecting the highest modularity.
+    layout = root / "seurat_layout.tsv"
+    if layout.exists():
+        with layout.open() as file:
+            rows = list(csv.DictReader(file, delimiter="\t"))
+        np.testing.assert_array_equal(cells, [row["barcode"] for row in rows])
+        seurat = np.array([row["cluster"] for row in rows])
+        report["reference_vs_seurat_ari"] = adjusted_rand_score(reference, seurat)
+        report["native_vs_seurat_ari"] = adjusted_rand_score(labels, seurat)
+        for entry, (_, g) in zip(report["by_seed"], runs):
+            entry["ari_vs_seurat"] = adjusted_rand_score(g, seurat)
+    if cross_graph:
+        # Isolate the effect of changing the optimizer and diagonal convention
+        # on the independent Python graph. Leave the original gate intact.
+        from analysis_seurat import cross_cluster
+        shared = snn.copy()
+        shared.setdiag(0)
+        shared.eliminate_zeros()
+        with tempfile.TemporaryDirectory() as tmp:
+            rust, r = cross_cluster(shared, cells, Path(tmp),
+                                    os.getenv("KIRA_SCG_BIN", "target/release/kira-scg"))
+        alternate, index = optimize(shared)
+        nx_labels = alternate[index][1]
+        report["python_graph"] = dict(
+            rust_vs_r=adjusted_rand_score(rust, r),
+            networkx_without_loops_vs_native=adjusted_rand_score(nx_labels, labels),
+            networkx_without_loops_vs_original=adjusted_rand_score(nx_labels, reference),
+            networkx_without_loops_vs_r=adjusted_rand_score(nx_labels, r),
+            networkx_without_loops_clusters=len(np.unique(nx_labels)),
+            original_networkx_vs_r=adjusted_rand_score(reference, r),
+            r_clusters=len(np.unique(r)),
+            native_end_to_end_vs_r=adjusted_rand_score(labels, r),
+        )
+        if layout.exists():
+            report["python_graph"]["networkx_without_loops_vs_seurat"] = adjusted_rand_score(
+                nx_labels, seurat
+            )
+        assert report["python_graph"]["rust_vs_r"] == 1.0
     text = json.dumps(report, indent=2)
     print(text)
     (root / "end-to-end.json").write_text(text+"\n")
@@ -109,4 +155,8 @@ def compare(mex, root):
 
 
 if __name__ == "__main__":
-    compare(*map(Path, sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mex", type=Path)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--cross-graph", action="store_true")
+    compare(**vars(parser.parse_args()))

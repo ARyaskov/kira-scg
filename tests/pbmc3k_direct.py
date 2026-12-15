@@ -299,7 +299,7 @@ def check_numpy(output, markers_only=False):
         report["markers"] = check_markers(output, fp, np)
         if not markers_only:
             check_scaling_pca(fp, report, np)
-            check_louvain(fp, report, np, nx)
+            check_louvain(fp, report, np, nx, output)
     return report
 
 
@@ -342,14 +342,15 @@ def check_scaling_pca(fp, report, np):
     report["pca_exact_rank50_relative_error"] = float(np.linalg.norm(ref_s[len(sigma):]) / np.linalg.norm(ref_s))
 
 
-def check_louvain(fp, report, np, nx):
+def check_louvain(fp, report, np, nx, output):
+    method = json.loads((output / "config.json").read_text())["clustering"]["method"]
     ncells = len(fp["obs/louvain/codes"])
     csr = fp["obsp/snn"]
     graph = nx.Graph()
     graph.add_nodes_from(range(ncells))
     for i, (start, end) in enumerate(zip(csr["indptr"][:-1], csr["indptr"][1:])):
         for j, weight in zip(csr["indices"][start:end], csr["data"][start:end]):
-            if j >= i:
+            if j > i or (j == i and method != "seurat-louvain"):
                 graph.add_edge(i, int(j), weight=float(weight) * (0.5 if i == j else 1.0))
     rust = fp["obs/louvain/codes"][:]
     rust_communities = [set(np.flatnonzero(rust == label)) for label in np.unique(rust)]

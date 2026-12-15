@@ -182,7 +182,12 @@ def knn_snn(analysis, scores, report):
     return shared
 
 
-def community_reference(snn, assignments, report):
+def community_reference(snn, assignments, report, root):
+    method = json.loads((root / "config.json").read_text())["clustering"]["method"]
+    if method == "seurat-louvain":
+        snn = snn.copy()
+        snn.setdiag(0)
+        snn.eliminate_zeros()
     # A CSR diagonal entry contributes once to weighted degree. NetworkX
     # degree counts an undirected self-loop twice.
     graph = nx.from_scipy_sparse_array(snn)
@@ -198,6 +203,8 @@ def community_reference(snn, assignments, report):
     rust_modularity = nx.community.modularity(graph, actual, resolution=0.5)
     ref_modularity = nx.community.modularity(graph, reference, resolution=0.5)
     assert rust_modularity > 0, rust_modularity
+    recorded = json.loads((root / "clustering/summary.json").read_text())[0]
+    assert abs(rust_modularity - recorded["modularity"]) < 1e-6
     report.update(
         louvain_clusters=len(actual), louvain_reference_clusters=len(reference),
         louvain_cluster_sizes=sorted(map(len, actual), reverse=True),
@@ -262,7 +269,7 @@ def main():
     normalized, hvg = qc_normalization_hvg(analysis, args.mex_dir, report)
     scores = scaling_pca(analysis, normalized, hvg, report)
     snn = knn_snn(analysis, scores, report)
-    community_reference(snn, analysis.obs["louvain"].astype(str).to_numpy(), report)
+    community_reference(snn, analysis.obs["louvain"].astype(str).to_numpy(), report, args.output_dir)
     umap_reference(analysis, scores, report, args.reference_layout)
     result = json.dumps(report, indent=2, allow_nan=False) + "\n"
     (args.output_dir / "analysis-reference.json").write_text(result, encoding="utf-8")
