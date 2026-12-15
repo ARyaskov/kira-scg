@@ -1,0 +1,607 @@
+//! Multilevel modularity and constant Potts community detection.
+use std::collections::BTreeMap;
+
+use rand::{Rng, SeedableRng, seq::SliceRandom};
+use serde::{Deserialize, Serialize};
+
+use crate::graph::WeightedGraph;
+use crate::{Error, Result};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClusterMethod {
+    #[default]
+    Louvain,
+    Leiden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Objective {
+    #[default]
+    Modularity,
+    ConstantPotts,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClusteringConfig {
+    pub method: ClusterMethod,
+    pub objective: Objective,
+    pub resolution: f64,
+    pub random_starts: usize,
+    pub seed: u64,
+    pub max_passes: usize,
+    pub max_levels: usize,
+    /// Number of repeated Leiden iterations on the original graph.
+    pub leiden_iterations: usize,
+    /// Tolerance for local gains in undirected edge-weight units.
+    pub tolerance: f64,
+    /// Leiden merge selection temperature. Zero chooses the largest gain.
+    pub refinement_randomness: f64,
+}
+
+impl Default for ClusteringConfig {
+    fn default() -> Self {
+        Self {
+            method: ClusterMethod::Louvain,
+            objective: Objective::Modularity,
+            resolution: 1.0,
+            random_starts: 1,
+            seed: 42,
+            max_passes: 100,
+            max_levels: 32,
+            leiden_iterations: 4,
+            tolerance: 1e-12,
+            refinement_randomness: 0.01,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ClusteringResult {
+    pub memberships: Vec<u32>,
+    pub cluster_sizes: Vec<usize>,
+    pub modularity: f64,
+    pub objective_value: f64,
+    pub resolution: f64,
+    pub seed: u64,
+    pub iterations: usize,
+    pub levels: usize,
+    pub converged: bool,
+    pub starts: Vec<StartDiagnostics>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StartDiagnostics {
+    pub seed: u64,
+    pub modularity: f64,
+    pub objective_value: f64,
+    pub iterations: usize,
+    pub levels: usize,
+    pub converged: bool,
+}
+
+struct Level {
+    offsets: Vec<usize>,
+    indices: Vec<u32>,
+    weights: Vec<f64>,
+    degree: Vec<f64>,
+    mass: Vec<f64>,
+}
+
+impl Level {
+    fn first(graph: &WeightedGraph) -> Self {
+        let degree = (0..graph.n_nodes())
+            .map(|row| graph.row(row).1.iter().map(|&w| f64::from(w)).sum())
+            .collect();
+        Self {
+            offsets: graph.offsets().iter().map(|&x| x as usize).collect(),
+            indices: graph.indices().to_vec(),
+            weights: graph.weights().iter().copied().map(f64::from).collect(),
+            degree,
+            mass: vec![1.0; graph.n_nodes()],
+        }
+    }
+
+    fn row(&self, node: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let span = self.offsets[node]..self.offsets[node + 1];
+        self.indices[span.clone()]
+            .iter()
+            .zip(&self.weights[span])
+            .map(|(&idx, &weight)| (idx as usize, weight))
+    }
+
+    fn aggregate(&self, labels: &[usize], count: usize) -> Self {
+        let mut nodes = vec![Vec::new(); count];
+        let mut degree = vec![0.0; count];
+        let mut mass = vec![0.0; count];
+        for (node, &group) in labels.iter().enumerate() {
+            nodes[group].push(node);
+            degree[group] += self.degree[node];
+            mass[group] += self.mass[node];
+        }
+        let mut offsets = Vec::with_capacity(count + 1);
+        let mut indices = Vec::new();
+        let mut weights = Vec::new();
+        offsets.push(0);
+        for nodes in nodes {
+            let mut row = BTreeMap::<usize, f64>::new();
+            for node in nodes {
+                for (neighbor, w) in self.row(node) {
+                    if w > 0.0 {
+                        *row.entry(labels[neighbor]).or_default() += w;
+                    }
+                }
+            }
+            for (column, value) in row {
+                indices.push(column as u32);
+                weights.push(value);
+            }
+            offsets.push(indices.len());
+        }
+        Self {
+            offsets,
+            indices,
+            weights,
+            degree,
+            mass,
+        }
+    }
+}
+
+/// Modularity using the sum of adjacency weights as the denominator. A
+/// stored diagonal contributes its weight once to the row degree; aggregated
+/// diagonals contain both original orientations of internal non-loop edges.
+pub fn modularity(graph: &WeightedGraph, labels: &[u32], resolution: f64) -> Result<f64> {
+    if labels.len() != graph.n_nodes()
+        || !resolution.is_finite()
+        || resolution < 0.0
+        || !graph.is_symmetric()
+    {
+        return Err(Error::invalid(
+            "modularity requires aligned labels, a finite nonnegative resolution and symmetric weights",
+        ));
+    }
+    let level = Level::first(graph);
+    let labels = normalize_external(labels);
+    let value = score(&level, &labels, Objective::Modularity, resolution);
+    if !value.is_finite() {
+        return Err(Error::invalid("modularity overflows at this resolution"));
+    }
+    Ok(value)
+}
+
+fn normalize_external(input: &[u32]) -> Vec<usize> {
+    let mut map = BTreeMap::new();
+    input
+        .iter()
+        .map(|&label| {
+            let next = map.len();
+            *map.entry(label).or_insert(next)
+        })
+        .collect()
+}
+
+fn compact(labels: &mut [usize], max: usize) -> usize {
+    let mut map = vec![usize::MAX; max];
+    let mut count = 0;
+    for label in labels {
+        if map[*label] == usize::MAX {
+            map[*label] = count;
+            count += 1;
+        }
+        *label = map[*label];
+    }
+    count
+}
+
+fn score(level: &Level, labels: &[usize], objective: Objective, resolution: f64) -> f64 {
+    let total: f64 = level.degree.iter().sum();
+    let mut volumes = vec![0.0; level.mass.len()];
+    let mut internal = 0.0;
+    let attr = if objective == Objective::Modularity {
+        &level.degree
+    } else {
+        &level.mass
+    };
+    for (i, &group) in labels.iter().enumerate() {
+        volumes[group] += attr[i];
+        for (neighbor, weight) in level.row(i) {
+            if labels[neighbor] == group {
+                internal += weight;
+            }
+        }
+    }
+    match objective {
+        Objective::Modularity if total > 0.0 => {
+            internal / total - resolution * volumes.iter().map(|w| (w / total).powi(2)).sum::<f64>()
+        }
+        Objective::Modularity => 0.0,
+        Objective::ConstantPotts => {
+            0.5 * internal - resolution * volumes.iter().map(|w| 0.5 * w * (w - 1.0)).sum::<f64>()
+        }
+    }
+}
+
+pub fn cluster(
+    graph: &WeightedGraph,
+    cfg: &ClusteringConfig,
+    initial: Option<&[u32]>,
+) -> Result<ClusteringResult> {
+    if !graph.is_symmetric() {
+        return Err(Error::invalid(
+            "clustering requires symmetric graph weights",
+        ));
+    }
+    let n = graph.n_nodes();
+    if initial.is_some_and(|labels| labels.len() != n)
+        || !cfg.resolution.is_finite()
+        || cfg.resolution < 0.0
+        || !cfg.tolerance.is_finite()
+        || cfg.tolerance < 0.0
+        || !cfg.refinement_randomness.is_finite()
+        || cfg.refinement_randomness < 0.0
+        || cfg.random_starts == 0
+        || cfg.max_passes == 0
+        || cfg.max_levels == 0
+        || cfg.leiden_iterations == 0
+    {
+        return Err(Error::invalid(
+            "invalid clustering parameters or initial memberships",
+        ));
+    }
+    let original = Level::first(graph);
+    let total: f64 = original.degree.iter().sum();
+    let initial = initial.map_or_else(|| (0..n).collect(), normalize_external);
+    let gamma = match cfg.objective {
+        Objective::Modularity if total > 0.0 => cfg.resolution / total,
+        Objective::Modularity => 0.0,
+        Objective::ConstantPotts => cfg.resolution,
+    };
+    let max_attribute = if cfg.objective == Objective::Modularity {
+        total
+    } else {
+        n as f64
+    };
+    if !gamma.is_finite() || !(gamma * max_attribute * max_attribute).is_finite() {
+        return Err(Error::invalid(
+            "clustering resolution exceeds the numerical range for this graph",
+        ));
+    }
+
+    let mut starts = Vec::new();
+    starts
+        .try_reserve_exact(cfg.random_starts)
+        .map_err(|_| Error::invalid("cannot allocate clustering start diagnostics"))?;
+    let mut best: Option<(Vec<usize>, StartDiagnostics)> = None;
+    for start in 0..cfg.random_starts {
+        let seed = cfg.seed.wrapping_add(start as u64);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut labels = initial.clone();
+        let mut passes = 0;
+        let mut levels = 0;
+        let mut converged = false;
+        if cfg.method == ClusterMethod::Leiden {
+            split_disconnected(&original, &mut labels);
+        }
+        let repeats = if cfg.method == ClusterMethod::Leiden {
+            cfg.leiden_iterations
+        } else {
+            1
+        };
+        for iteration in 0..repeats {
+            let run = hierarchy(&original, labels.clone(), gamma, cfg, &mut rng);
+            passes += run.passes;
+            levels += run.levels;
+            converged =
+                run.converged && (cfg.method == ClusterMethod::Louvain || run.labels == labels);
+            labels = run.labels;
+            if converged || iteration + 1 == repeats {
+                break;
+            }
+        }
+        let summary = StartDiagnostics {
+            seed,
+            modularity: score(&original, &labels, Objective::Modularity, cfg.resolution),
+            objective_value: score(&original, &labels, cfg.objective, cfg.resolution),
+            iterations: passes,
+            levels,
+            converged,
+        };
+        if best.as_ref().is_none_or(|(previous, result)| {
+            summary.objective_value > result.objective_value
+                || (summary.objective_value == result.objective_value && labels < *previous)
+        }) {
+            best = Some((labels, summary.clone()));
+        }
+        starts.push(summary);
+    }
+    let (labels, summary) = best.expect("at least one start was validated");
+    let mut cluster_sizes = vec![0; labels.iter().copied().max().map_or(0, |i| i + 1)];
+    for &label in &labels {
+        cluster_sizes[label] += 1;
+    }
+    Ok(ClusteringResult {
+        memberships: labels.into_iter().map(|label| label as u32).collect(),
+        cluster_sizes,
+        modularity: summary.modularity,
+        objective_value: summary.objective_value,
+        resolution: cfg.resolution,
+        seed: summary.seed,
+        iterations: summary.iterations,
+        levels: summary.levels,
+        converged: summary.converged,
+        starts,
+    })
+}
+
+struct HierarchyResult {
+    labels: Vec<usize>,
+    passes: usize,
+    levels: usize,
+    converged: bool,
+}
+
+fn hierarchy(
+    original: &Level,
+    mut partition: Vec<usize>,
+    gamma: f64,
+    cfg: &ClusteringConfig,
+    rng: &mut impl Rng,
+) -> HierarchyResult {
+    let n = partition.len();
+    let mut membership: Vec<_> = (0..n).collect();
+    let mut labels = partition.clone();
+    let mut aggregated = None;
+    let mut count = n;
+    let mut passes = 0;
+    let mut levels = 0;
+    let mut converged = false;
+    let mut local_converged = true;
+    for _ in 0..cfg.max_levels {
+        let graph = aggregated.as_ref().unwrap_or(original);
+        let attributes = if cfg.objective == Objective::Modularity {
+            &graph.degree
+        } else {
+            &graph.mass
+        };
+        let (used, settled) = local_move(graph, attributes, &mut partition, gamma, cfg, rng);
+        local_converged &= settled;
+        passes += used;
+        levels += 1;
+        let groups = if cfg.method == ClusterMethod::Leiden {
+            split_disconnected(graph, &mut partition)
+        } else {
+            compact(&mut partition, count)
+        };
+        for (label, &node) in labels.iter_mut().zip(&membership) {
+            *label = partition[node];
+        }
+        compact(&mut labels, count);
+        let mut refined = if cfg.method == ClusterMethod::Leiden {
+            refine(graph, attributes, &partition, gamma, cfg, rng)
+        } else {
+            partition.clone()
+        };
+        let next_count = if cfg.method == ClusterMethod::Leiden {
+            compact(&mut refined, count)
+        } else {
+            groups
+        };
+        if next_count == count {
+            converged = local_converged;
+            break;
+        }
+        let mut inherited = vec![0; next_count];
+        for (node, &subgroup) in refined.iter().enumerate() {
+            inherited[subgroup] = partition[node];
+        }
+        for node in &mut membership {
+            *node = refined[*node];
+        }
+        aggregated = Some(graph.aggregate(&refined, next_count));
+        partition = inherited;
+        count = next_count;
+    }
+    HierarchyResult {
+        labels,
+        passes,
+        levels,
+        converged,
+    }
+}
+
+fn volumes(labels: &[usize], attr: &[f64]) -> Vec<f64> {
+    let mut total = vec![0.0; labels.len()];
+    for (&group, &value) in labels.iter().zip(attr) {
+        total[group] += value;
+    }
+    total
+}
+
+fn local_move(
+    graph: &Level,
+    attr: &[f64],
+    labels: &mut [usize],
+    gamma: f64,
+    cfg: &ClusteringConfig,
+    rng: &mut impl Rng,
+) -> (usize, bool) {
+    let n = labels.len();
+    let mut total = volumes(labels, attr);
+    let mut size = vec![0usize; n];
+    for &label in labels.iter() {
+        size[label] += 1;
+    }
+    let mut empty: Vec<_> = (0..n).filter(|&id| size[id] == 0).collect();
+    let mut order: Vec<_> = (0..n).collect();
+    let mut adjacent = vec![0.0; n];
+    let mut touched = Vec::new();
+    for pass in 1..=cfg.max_passes {
+        order.shuffle(rng);
+        let mut moves = 0;
+        for &node in &order {
+            let prior = labels[node];
+            for (neighbor, weight) in graph.row(node) {
+                if neighbor == node || weight <= 0.0 {
+                    continue;
+                }
+                let group = labels[neighbor];
+                if adjacent[group] == 0.0 {
+                    touched.push(group);
+                }
+                adjacent[group] += weight;
+            }
+            size[prior] -= 1;
+            total[prior] -= attr[node];
+            if size[prior] == 0 {
+                total[prior] = 0.0;
+                empty.push(prior);
+            }
+            let quality = |group: usize| adjacent[group] - gamma * attr[node] * total[group];
+            let mut best = prior;
+            let stay = quality(prior);
+            let mut best_quality = stay;
+            for target in touched.iter().copied().chain(empty.last().copied()) {
+                let value = quality(target);
+                if value > best_quality {
+                    best = target;
+                    best_quality = value;
+                }
+            }
+            if best_quality - stay <= cfg.tolerance {
+                best = prior;
+            }
+            if size[best] == 0 {
+                debug_assert_eq!(empty.last(), Some(&best));
+                empty.pop();
+            }
+            labels[node] = best;
+            size[best] += 1;
+            total[best] += attr[node];
+            moves += usize::from(best != prior);
+            for group in touched.drain(..) {
+                adjacent[group] = 0.0;
+            }
+        }
+        if moves == 0 {
+            return (pass, true);
+        }
+    }
+    (cfg.max_passes, false)
+}
+
+fn split_disconnected(graph: &Level, labels: &mut [usize]) -> usize {
+    let mut components = vec![usize::MAX; labels.len()];
+    let mut stack = Vec::new();
+    let mut count = 0;
+    for node in 0..labels.len() {
+        if components[node] != usize::MAX {
+            continue;
+        }
+        stack.push(node);
+        components[node] = count;
+        while let Some(current) = stack.pop() {
+            for (adjacent, weight) in graph.row(current) {
+                if weight > 0.0
+                    && labels[adjacent] == labels[node]
+                    && components[adjacent] == usize::MAX
+                {
+                    components[adjacent] = count;
+                    stack.push(adjacent);
+                }
+            }
+        }
+        count += 1;
+    }
+    labels.copy_from_slice(&components);
+    count
+}
+
+fn refine(
+    graph: &Level,
+    attr: &[f64],
+    parent: &[usize],
+    gamma: f64,
+    cfg: &ClusteringConfig,
+    rng: &mut impl Rng,
+) -> Vec<usize> {
+    let n = parent.len();
+    let parent_volume = volumes(parent, attr);
+    let mut groups: Vec<_> = (0..n).collect();
+    let mut size = vec![1; n];
+    let mut totals = attr.to_vec();
+    let mut boundary: Vec<f64> = (0..n)
+        .map(|node| {
+            graph
+                .row(node)
+                .filter(|&(neighbor, _)| node != neighbor && parent[node] == parent[neighbor])
+                .map(|(_, weight)| weight)
+                .sum()
+        })
+        .collect();
+    let mut order: Vec<_> = (0..n).collect();
+    order.shuffle(rng);
+    let mut adjacent = vec![0.0; n];
+    let mut touched = Vec::new();
+    let mut candidates = Vec::<(usize, f64)>::new();
+    for node in order {
+        let full = parent_volume[parent[node]];
+        if size[groups[node]] != 1 || boundary[node] < gamma * attr[node] * (full - attr[node]) {
+            continue;
+        }
+        for (neighbor, weight) in graph.row(node) {
+            if neighbor == node || weight <= 0.0 || parent[neighbor] != parent[node] {
+                continue;
+            }
+            let group = groups[neighbor];
+            if adjacent[group] == 0.0 {
+                touched.push(group);
+            }
+            adjacent[group] += weight;
+        }
+        candidates.clear();
+        // Remaining singleton is a valid zero-gain refinement decision.
+        candidates.push((node, 0.0));
+        for group in touched.iter().copied() {
+            if boundary[group] >= gamma * totals[group] * (full - totals[group]) {
+                let gain = adjacent[group] - gamma * attr[node] * totals[group];
+                if gain >= 0.0 {
+                    candidates.push((group, gain));
+                }
+            }
+        }
+        let &(best, max_gain) = candidates
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("singleton candidate");
+        let target = if cfg.refinement_randomness > 0.0 {
+            let weight = |gain: f64| ((gain - max_gain) / cfg.refinement_randomness).exp();
+            let total: f64 = candidates.iter().map(|&(_, gain)| weight(gain)).sum();
+            let mut sample = rng.gen_range(0.0..total);
+            candidates
+                .iter()
+                .find_map(|&(group, gain)| {
+                    sample -= weight(gain);
+                    (sample < 0.0).then_some(group)
+                })
+                .unwrap_or(best)
+        } else {
+            best
+        };
+        if target != node {
+            groups[node] = target;
+            boundary[target] =
+                (boundary[target] + boundary[node] - 2.0 * adjacent[target]).max(0.0);
+            size[target] += 1;
+            size[node] = 0;
+            totals[target] += attr[node];
+            totals[node] = 0.0;
+        }
+        for group in touched.drain(..) {
+            adjacent[group] = 0.0;
+        }
+    }
+    groups
+}

@@ -1,5 +1,6 @@
 pub mod annotation;
 pub mod cli;
+pub mod clustering;
 pub mod de;
 pub mod error;
 pub mod export;
