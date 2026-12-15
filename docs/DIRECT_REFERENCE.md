@@ -1,5 +1,8 @@
 # Direct PBMC3k reference checks
 
+> The measurements below predate the integrated Seurat defaults.
+> See the [updated direct and end-to-end results](SEURAT_VALIDATION.md).
+
 These checks compare persisted outputs from the PBMC3k analysis with direct
 formulas and independent libraries. The scalar checks use Python and
 `h5dump`. The optional numerical checks use NumPy, h5py, and NetworkX.

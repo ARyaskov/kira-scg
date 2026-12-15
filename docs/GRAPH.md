@@ -80,6 +80,15 @@ convergence false if a configured iteration cap prevents the stability
 checks from completing.
 
 Louvain alternates greedy local moving and graph aggregation.
+The integrated analysis uses `seurat-louvain`, also available with
+`cluster --method seurat-louvain`. Like the serial
+[Seurat optimizer](https://github.com/satijalab/seurat/blob/v6.0.1/src/ModularityOptimizer.cpp),
+it excludes the input diagonal, retains internal edge weights after
+aggregation and shares one seeded 48-bit random stream across starts.
+Each start can revisit the original graph up to `louvain_iterations` times.
+It does not run Seurat's separate singleton grouping step.
+Standalone `louvain` retains the original loop and seed conventions.
+
 Leiden alternates local moving, constrained random refinement within
 communities, and aggregation by the refined partition with inherited
 parent memberships. It repeats from the original graph and splits
@@ -88,7 +97,7 @@ uses full local sweeps. Its schedule and random draws can differ from
 [the reference algorithm](https://arxiv.org/abs/1810.08473).
 
 For modularity, the null model uses weighted node degrees and the sum of
-all directed adjacency weights. A stored loop contributes once to the
+all directed adjacency weights. Outside the serial Seurat mode, a stored loop contributes once to the
 degree. When importing a representation in which loops contribute twice,
 double the diagonal weights before clustering. The Constant Potts Model
 instead uses original node cardinalities and the penalty
@@ -152,8 +161,8 @@ attain the same objective. Every Leiden partition was connected at the
 community level. Separately, Rust tests check SNN edges against direct
 neighbor-set intersections, and modularity against an independent dense
 formula. These comparisons establish behavior on the tested graphs.
-Matching Seurat community assignments end to end requires a separate
-test of the full biological workflow.
+See the [independent Seurat workflow](SEURAT_VALIDATION.md) for
+same-graph and end-to-end results.
 
 ```bash
 python3 -m pip install igraph==1.0.0

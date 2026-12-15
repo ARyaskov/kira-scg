@@ -19,9 +19,10 @@ or Leiden, UMAP, optional t-SNE, markers, annotation, plots, H5AD and replay.
 See [standalone expression](docs/EXPRESSION_CLI.md) and
 [geometry commands](docs/GEOMETRY_CLI.md) for individual stages.
 
-The [validation and performance report](docs/ANALYSIS_VALIDATION.md)
-separates shared-input checks from full workflow agreement. Independent
-end-to-end clustering missed the ARI target. Seurat parity remains unverified.
+The [PBMC3k comparison with Seurat 6.0.1](docs/SEURAT_VALIDATION.md)
+measured end-to-end ARI 0.98770. The separate Scanpy and NetworkX workflow
+with diagonal weights scored 0.89065, below its 0.90 target. The
+[earlier report](docs/ANALYSIS_VALIDATION.md) records baseline timings.
 See the [machine-readable status](docs/analysis-status.json) for scope.
 
 ## Existing workflows
@@ -32,7 +33,7 @@ The CLI supports
 - QC metrics for cells and genes
 - cell/gene filtering
 - optional normalization (`log1p` after library-size scaling)
-- [batch-aware HVG selection](docs/HVG.md) with `scanpy-seurat`, `seurat-v3`, `kira`, and `legacy-dispersion`
+- [batch-aware HVG selection](docs/HVG.md) with `scanpy-seurat`, `seurat-v3`, `seurat-vst`, `kira`, and `legacy-dispersion`
 - optional PCA
 - optional AnnData `.h5ad` export
 - barcode-aligned categorical and numeric metadata
@@ -97,7 +98,7 @@ Notes:
 - `--max-mt` uses a fraction from 0 to 1. `--mito-genes` overrides imported `var.mt` flags and prefix matching with a file containing one gene identifier or symbol per line. The H5AD column `pct_counts_mt` uses percentages from 0 to 100.
 - See [sample-aware QC](docs/ADVANCED_QC.md) for MAD cutoffs, gene sets, and empty libraries. Input cells with zero counts are dropped by default.
 - The default with `--normalize` and the `scanpy` alias now select `scanpy-seurat`. Use `--hvg-mode legacy-dispersion` to reproduce the old dispersion algorithm or `--no-hvg` to skip selection.
-- `--hvg-mode seurat-v3` uses raw integer counts before optional normalization. Other HVG modes require normalization. Use `--batch-key` for batch-aware selection.
+- `--hvg-mode seurat-v3` and `--hvg-mode seurat-vst` use raw integer counts before optional normalization. Other HVG modes require normalization. Use `--batch-key` for batch-aware selection.
 - [H5AD import and export](docs/ANNDATA_COMPATIBILITY.md) support selecting gene annotations, retaining layers, and resolving metadata conflicts. [Convert Zarr, MuData, and Loom](docs/CONVERSION.md) with the optional Python adapter.
 - With normalization enabled, H5AD stores filtered input counts in `layers["counts"]` and log-normalized expression in `X`.
 - PCA requires HVG and at least two retained cells. It centers expression implicitly and exports scores, gene loadings, and explained variance in Scanpy-compatible fields.

@@ -72,6 +72,15 @@ dense workspace fits the configured budget. The estimate includes
 simultaneous PCA matrices and decomposition workspace but excludes storage
 owned by the input and allocator bookkeeping.
 
+The integrated workflow calls `run_krylov_pca` by default. It keeps each
+orthonormal basis from the initial draw and the power iterations, applies
+QR to the combined matrix, then projects and solves the reduced SVD. With
+block width W and P iterations the combined width is W times (P + 1). If
+that exceeds the smaller dimension or the workspace estimate exceeds
+the budget, only the final block is used. The `sketch_columns` diagnostic
+records the actual width, or zero in exact mode. Checkpoints distinguish
+the solver and, for Krylov, the workspace limit.
+
 Results expose singular values, squared singular values divided by
 `cells - 1`, ratios relative to the transformed matrix's Frobenius energy,
 and their cumulative sum. If clipping leaves nonzero column means, these

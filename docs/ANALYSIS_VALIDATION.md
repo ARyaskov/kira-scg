@@ -1,5 +1,10 @@
 # Analysis compatibility and measurements
 
+> Historical baseline through 1f8977f. See [current Seurat and Python
+> comparisons](SEURAT_VALIDATION.md) for the new defaults, updated results
+> and the remaining differences. Use the earlier revision to reproduce
+> the measurements below.
+
 These measurements use the [native PBMC3k workflow](ANALYSIS.md).
 The independent end-to-end test **fails** its clustering target. The
 same-graph community comparison and the end-to-end comparison use
@@ -163,7 +168,5 @@ echo '{"exact_pca":true,"memory_budget_bytes":1073741824,"umap":null,"export_h5a
 python -B tests/analysis_end_to_end.py "$M" target/exact-pca
 ```
 
-The independent R workflow is pending. In the repository's R validation
-environment, use `Rscript tests/analysis_seurat.R "$M" "$OUT"`. This
-script uses mutual best cluster matches and prints per-group overlap.
-The Python workflow uses optimal assignment. Treat their results separately.
+The R workflow was pending at this baseline. The current R and Python
+comparisons use maximum-overlap one-to-one cluster matching.

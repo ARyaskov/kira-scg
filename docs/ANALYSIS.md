@@ -2,7 +2,7 @@
 
 Run these commands from the checkout. The native workflow needs the Rust
 toolchain pinned in the repository, a C compiler and CMake for bundled HDF5.
-Reference comparisons run separately. Use a fresh output path for each run.
+See the [Seurat validation report](SEURAT_VALIDATION.md) for independent comparisons. Use a fresh output path for each run.
 
 ## Input and analysis
 
@@ -103,11 +103,14 @@ dropped. Individual public stage APIs allow earlier release.
 
 - [Scaling and PCA](SCALING.md) use the 2,000 VST genes by default,
   sample SD, upper clipping at 10, 50 weighted randomized PCs, oversampling
-  20 and five power iterations. Exact SVD is opt-in. Select all retained
+  20 and five power iterations. The integrated defaults use interpolated
+  `seurat-vst` and a block Krylov sketch when the budget allows it.
+  Set `krylov_pca` to false for the final iterate only. Exact SVD is opt-in. Select all retained
   genes or ordered IDs via `all_genes` or `feature_ids`.
 - [Neighbors and communities](GRAPH.md) use exact Euclidean KNN on PCs
   1 through 10, K=20 including self, Jaccard SNN with loops and threshold
-  1/15, and ten Louvain starts at resolution 0.5. Additional resolutions
+  1/15, and ten serial `seurat-louvain` starts at resolution 0.5. The
+  optimizer excludes the input diagonal from modularity. Additional resolutions
   share a graph. The first partition supplies markers and labels.
 - [Embeddings](EMBEDDING.md) use a separate cosine neighborhood of size
   30 for UMAP, spectral initialization, minimum distance 0.3 and 500 epochs.

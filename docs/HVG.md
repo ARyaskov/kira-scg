@@ -11,7 +11,8 @@ every retained cell.
 | `scanpy-seurat` | Log1p | Log dispersion standardized in equal-width bins of the log mean |
 | `legacy-dispersion` | Log1p | Dispersion standardized in equal-width bins of the log mean on the stored scale |
 | `kira` | Log1p | Positive residual above a local linear trend of log variance against log mean |
-| `seurat-v3` | Raw integral counts | Standardized variance after clipping |
+| `seurat-v3` | Raw integral counts | Direct LOESS, standardized variance after clipping |
+| `seurat-vst` | Raw integral counts | Interpolated LOESS, standardized variance after clipping |
 
 `scanpy-seurat` follows the Seurat dispersion flavor in Scanpy 1.11.5
 and can include multiple genes at a tied cutoff when used without a batch
@@ -33,6 +34,12 @@ the fitted variance, clips positive standardized values at `sqrt(n_cells)`,
 and divides their squared sum by `n_cells - 1`. Implicit zeros contribute to
 both moments and the standardized variance. Each batch needs at least two
 retained cells.
+
+The integrated analysis selects `seurat-vst`. This mode evaluates local
+quadratic fits and slopes on a subdivided one-dimensional grid, then
+interpolates the trend with cubic Hermite polynomials. Small or degenerate
+inputs use direct fits. Equal exported f32 scores retain feature order.
+The [PBMC3k check](SEURAT_VALIDATION.md) compares scores as well as membership.
 
 The VST scores follow the equations used by Seurat and Scanpy. Both reference
 tools use interpolated LOESS by default, so their scores and near-cutoff
