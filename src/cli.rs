@@ -370,6 +370,12 @@ pub enum HvgModeCli {
 
 #[derive(Debug, Args)]
 pub struct AnalyzeArgs {
+    /// Save an integrity-checked projection checkpoint.
+    #[arg(long)]
+    pub checkpoint: bool,
+    /// Reuse a compatible PCA checkpoint after revalidating input counts and order.
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
     /// Render the plot collection as SVG, PNG or both.
     #[cfg(feature = "plots")]
     #[arg(long,value_parser=["all","svg","png"])]

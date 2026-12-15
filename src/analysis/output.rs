@@ -60,6 +60,15 @@ pub fn write(path: &Path, r: &AnalysisResult) -> Result<()> {
                 .ok_or_else(|| Error::invalid("missing PCA"))?;
         let k = p.explained_variance.len();
         write_json(&root.join("config.json"), &r.config)?;
+        if r.config.checkpoint {
+            checkpoint::save(
+                &root.join("pca/checkpoint.bin"),
+                &r.qc,
+                &r.config,
+                &r.scaling,
+                &r.diagnostics,
+            )?;
+        }
         write_json(&root.join("qc/summary.json"), &r.filter)?;
         write_json(&root.join("qc/retained.json"), &r.qc.summary)?;
         write_json(&root.join("pca/diagnostics.json"), &r.diagnostics)?;

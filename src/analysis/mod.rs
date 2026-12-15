@@ -1,4 +1,5 @@
 //! Single-load, cell-aligned analysis. All indices in this module are zero-based.
+pub mod checkpoint;
 mod output;
 use crate::{
     Error, Result,
@@ -73,6 +74,7 @@ pub struct Config {
     pub memory_budget_bytes: usize,
     pub export_h5ad: bool,
     pub tables: bool,
+    pub checkpoint: bool,
     #[cfg(feature = "plots")]
     pub plots: Option<crate::visualization::PlotConfig>,
 }
@@ -134,6 +136,7 @@ impl Default for Config {
             memory_budget_bytes: 512 << 20,
             export_h5ad: cfg!(feature = "hdf5-io"),
             tables: true,
+            checkpoint: false,
             #[cfg(feature = "plots")]
             plots: None,
         }
@@ -160,6 +163,11 @@ impl Config {
 
     pub fn resolve(&mut self) -> Result<()> {
         pipeline::validate_threads(self.threads)?;
+        if self.checkpoint && !self.regress.is_empty() {
+            return Err(Error::invalid(
+                "checkpointing with regression is unsupported",
+            ));
+        }
         if self.memory_budget_bytes == 0
             || self.components == 0
             || self.min_group == 0
@@ -357,6 +365,10 @@ pub fn project(q: &mut QcResult, c: &Config) -> Result<(Vec<ScalingParameters>, 
         power_iters: c.power_iters,
     });
     q.pca = Some(result.pca);
+    attach_parameters(q, &params)?;
+    Ok((params, diagnostics))
+}
+fn attach_parameters(q: &mut QcResult, params: &[ScalingParameters]) -> Result<()> {
     let mut var = CellMetadata::new(q.dataset.n_genes());
     for (key, get) in [
         (
@@ -368,21 +380,31 @@ pub fn project(q: &mut QcResult, c: &Config) -> Result<(Vec<ScalingParameters>, 
         ("scale_multiplier", |p| p.multiplier),
     ] {
         let mut v = vec![f64::NAN; q.dataset.n_genes()];
-        for p in &params {
+        for p in params {
             v[p.gene] = get(p);
         }
         var.insert(key.into(), Column::Numeric(v))?;
     }
     q.dataset
-        .attach_axis_metadata(CellMetadata::new(q.dataset.n_cells()), var)?;
-    Ok((params, diagnostics))
+        .attach_axis_metadata(CellMetadata::new(q.dataset.n_cells()), var)
 }
 
-pub fn run(data: Dataset, mut config: Config) -> Result<AnalysisResult> {
-    config.resolve()?;
-    pipeline::with_threads(config.threads, || analyze(data, config))
+pub fn run(data: Dataset, config: Config) -> Result<AnalysisResult> {
+    run_with_checkpoint(data, config, None)
 }
-fn analyze(data: Dataset, config: Config) -> Result<AnalysisResult> {
+pub fn run_with_checkpoint(
+    data: Dataset,
+    mut config: Config,
+    resume: Option<&std::path::Path>,
+) -> Result<AnalysisResult> {
+    config.resolve()?;
+    pipeline::with_threads(config.threads, || analyze(data, config, resume))
+}
+fn analyze(
+    data: Dataset,
+    config: Config,
+    resume: Option<&std::path::Path>,
+) -> Result<AnalysisResult> {
     let mut seconds = BTreeMap::new();
     let mut last = Instant::now();
     let mut mark = |key| {
@@ -391,7 +413,13 @@ fn analyze(data: Dataset, config: Config) -> Result<AnalysisResult> {
     };
     let (mut qc, filter) = preprocess(data, &config)?;
     mark("preprocessing");
-    let (scaling, diagnostics) = project(&mut qc, &config)?;
+    let (scaling, diagnostics) = if let Some(path) = resume {
+        let result = checkpoint::resume(path, &mut qc, &config)?;
+        attach_parameters(&mut qc, &result.0)?;
+        result
+    } else {
+        project(&mut qc, &config)?
+    };
     mark("projection");
     let p = qc
         .pca

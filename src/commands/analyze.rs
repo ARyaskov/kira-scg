@@ -130,6 +130,7 @@ pub fn run(args: AnalyzeArgs) -> Result<()> {
         plots.svg = mode != "png";
         plots.png = mode != "svg";
     }
+    c.checkpoint |= args.checkpoint;
     c.resolve()?;
     if args.out.exists() {
         return Err(Error::invalid("choose a new output directory"));
@@ -148,7 +149,7 @@ pub fn run(args: AnalyzeArgs) -> Result<()> {
     }
     pipeline::log_step("load", start, "");
     let load = start.elapsed().as_secs_f64();
-    let mut result = analysis::run(data, c)?;
+    let mut result = analysis::run_with_checkpoint(data, c, args.resume.as_deref())?;
     result.seconds.insert("load", load);
     analysis::write(&args.out, &result)
 }

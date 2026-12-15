@@ -835,6 +835,7 @@ fn analysis_config_replays_and_rejects_invalid_ranges() {
             "--seed",
             "77",
             "--no-h5ad",
+            "--checkpoint",
         ]);
     let out = base.output().unwrap();
     assert!(
@@ -850,6 +851,9 @@ fn analysis_config_replays_and_rejects_invalid_ranges() {
         .arg(&cfg)
         .arg("--out")
         .arg(dir.join("again"));
+    replay
+        .arg("--resume")
+        .arg(dir.join("first/pca/checkpoint.bin"));
     assert!(replay.status().unwrap().success());
     for path in [
         "config.json",
