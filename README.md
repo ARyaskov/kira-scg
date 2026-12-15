@@ -1,6 +1,30 @@
 # kira-scg
 
-kira-scg is a Rust CLI and library for sparse single-cell RNA-seq preprocessing, marker discovery, and pseudobulk aggregation.
+kira-scg is a Rust CLI and library for sparse single-cell RNA-seq analysis, marker discovery, and pseudobulk aggregation.
+
+## Complete analysis
+
+Build with the repository pin (Rust 1.100.1) and run from the checkout.
+
+```bash
+cargo build --release --locked
+target/release/kira-scg analyze --input target/pbmc3k/filtered_gene_bc_matrices/hg19 \
+  --out results --coerce-integral-counts --threads 4 --seed 42 \
+  --signatures signatures/human_pbmc.tsv --plots all --checkpoint
+```
+
+The [PBMC3k guide](docs/ANALYSIS.md) covers input download, QC thresholds,
+scaling, optional regression, PCA, exact or approximate search, SNN, Louvain
+or Leiden, UMAP, optional t-SNE, markers, annotation, plots, H5AD and replay.
+See [standalone expression](docs/EXPRESSION_CLI.md) and
+[geometry commands](docs/GEOMETRY_CLI.md) for individual stages.
+
+The [validation and performance report](docs/ANALYSIS_VALIDATION.md)
+separates shared-input checks from full workflow agreement. Independent
+end-to-end clustering missed the ARI target. Seurat parity remains unverified.
+See the [machine-readable status](docs/analysis-status.json) for scope.
+
+## Existing workflows
 
 The CLI supports
 
@@ -18,7 +42,7 @@ The CLI supports
 ## Requirements
 - Rust toolchain with `rustc >= 1.100`
 - C compiler and CMake for the bundled HDF5 build with the default features. PCA uses pure-Rust faer.
-- Use `cargo build --release --no-default-features` for sequential MEX input, QC, and statistical commands. `threads` enables Rayon, and `hdf5-io` enables Cell Ranger HDF5 and AnnData H5AD input and H5AD export. Each feature can be enabled separately.
+- Use `cargo build --release --no-default-features` for sequential MEX input, QC, and statistical commands. `threads` enables Rayon, and `hdf5-io` enables Cell Ranger HDF5 and AnnData H5AD input and H5AD export. The `plots` feature enables native SVG and PNG output. Each feature can be enabled separately.
 
 ## Input
 `--input` accepts a 10x MEX directory, a Cell Ranger `filtered_feature_bc_matrix.h5` file, or an AnnData `.h5ad` file. MEX discovery supports plain and gzipped files. A prefixed matrix uses annotations with the same prefix.
