@@ -29,10 +29,20 @@ mod analyze_command;
 #[path = "commands/geometry.rs"]
 mod geometry_command;
 
+#[path = "commands/expression.rs"]
+mod expression_command;
+use expression_command::Stage;
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Scale(args) => expression_command::run(*args, Stage::Scale)?,
+        Command::Pca(args) => expression_command::run(*args, Stage::Pca)?,
+        Command::Annotate(args) => expression_command::run(*args, Stage::Annotate)?,
+        #[cfg(feature = "plots")]
+        Command::Plot(args) => expression_command::run(*args, Stage::Plot)?,
+        Command::Validate(args) => expression_command::run(*args, Stage::Validate)?,
         Command::Geometry(args) => geometry_command::run(args)?,
         Command::Analyze(args) => analyze_command::run(*args)?,
         Command::Markers(args) => markers_command::run(args)?,

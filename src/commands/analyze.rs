@@ -10,6 +10,23 @@ use kira_scg::{
 use std::{fs, time::Instant};
 
 pub fn run(args: AnalyzeArgs) -> Result<()> {
+    if args.cluster_key.is_some() {
+        return Err(Error::invalid("--cluster-key applies to annotate or plot"));
+    }
+    let c = configuration(&args)?;
+    if args.out.exists() {
+        return Err(Error::invalid("choose a new output directory"));
+    }
+    let start = Instant::now();
+    let data = load_dataset(&args)?;
+    pipeline::log_step("load", start, "");
+    let load = start.elapsed().as_secs_f64();
+    let mut result = analysis::run_with_checkpoint(data, c, args.resume.as_deref())?;
+    result.seconds.insert("load", load);
+    analysis::write(&args.out, &result)
+}
+
+pub(super) fn configuration(args: &AnalyzeArgs) -> Result<Config> {
     let mut c: Config = match &args.config {
         Some(path) => Config::from_json(&fs::read(path).map_err(|e| Error::io(path, e))?)?,
         None => Config::default(),
@@ -105,12 +122,12 @@ pub fn run(args: AnalyzeArgs) -> Result<()> {
         c.tables = false
     }
     if !args.regress.is_empty() {
-        c.regress = args.regress;
+        c.regress.clone_from(&args.regress);
     }
-    if let Some(path) = args.signatures {
-        c.signatures = annotation::read(&path)?;
+    if let Some(path) = &args.signatures {
+        c.signatures = annotation::read(path)?;
     }
-    if let Some(dims) = args.dims {
+    if let Some(dims) = &args.dims {
         let err = || Error::invalid("expected a one-based inclusive PC range such as 1:10");
         let (start, end) = dims.split_once(':').ok_or_else(err)?;
         let lo = start.parse::<usize>().map_err(|_| err())?;
@@ -125,31 +142,27 @@ pub fn run(args: AnalyzeArgs) -> Result<()> {
         c.neighbors.dimensions = (lo - 1..hi).collect();
     }
     #[cfg(feature = "plots")]
-    if let Some(mode) = args.plots {
+    if let Some(mode) = &args.plots {
         let plots = c.plots.get_or_insert_default();
         plots.svg = mode != "png";
         plots.png = mode != "svg";
     }
     c.checkpoint |= args.checkpoint;
     c.resolve()?;
-    if args.out.exists() {
-        return Err(Error::invalid("choose a new output directory"));
-    }
-    let start = Instant::now();
+    Ok(c)
+}
+
+pub(super) fn load_dataset(args: &AnalyzeArgs) -> Result<kira_scg::types::Dataset> {
     let mut data = input::load_with_options(&args.input, args.expression.options()?)?.dataset;
-    if let Some(path) = args.metadata {
+    if let Some(path) = &args.metadata {
         let numeric = args.numeric.iter().map(String::as_str).collect::<Vec<_>>();
         data.import_cell_metadata(
-            &path,
+            path,
             &ImportOptions {
                 numeric: &numeric,
                 ..Default::default()
             },
         )?;
     }
-    pipeline::log_step("load", start, "");
-    let load = start.elapsed().as_secs_f64();
-    let mut result = analysis::run_with_checkpoint(data, c, args.resume.as_deref())?;
-    result.seconds.insert("load", load);
-    analysis::write(&args.out, &result)
+    Ok(data)
 }

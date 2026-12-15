@@ -11,7 +11,7 @@ use crate::markers::{Adjustment, Direction, Method, RankBy};
 #[command(
     name = "kira-scg",
     version,
-    about = "Single-cell genomics preprocessing engine"
+    about = "Sparse single-cell analysis engine"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -24,6 +24,17 @@ pub enum Command {
     Geometry(crate::geometry_cli::Geometry),
     /// Analyze raw counts using sequential QC, PCA, graphs, clustering and embeddings.
     Analyze(Box<AnalyzeArgs>),
+    /// Estimate gene scaling parameters on normalized expression.
+    Scale(Box<AnalyzeArgs>),
+    /// Compute a projection for standalone neighborhood analysis.
+    Pca(Box<AnalyzeArgs>),
+    /// Score cell-type signatures on supplied group labels.
+    Annotate(Box<AnalyzeArgs>),
+    /// Render a saved analysis without rerunning clustering.
+    #[cfg(feature = "plots")]
+    Plot(Box<AnalyzeArgs>),
+    /// Validate saved analysis arrays and axis alignment.
+    Validate(Box<AnalyzeArgs>),
     Load {
         #[arg(long)]
         input: PathBuf,
@@ -370,6 +381,9 @@ pub enum HvgModeCli {
 
 #[derive(Debug, Args)]
 pub struct AnalyzeArgs {
+    /// Categorical metadata key for standalone annotation or plots.
+    #[arg(long)]
+    pub cluster_key: Option<String>,
     /// Save an integrity-checked projection checkpoint.
     #[arg(long)]
     pub checkpoint: bool,

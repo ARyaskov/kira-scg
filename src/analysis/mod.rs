@@ -284,6 +284,86 @@ fn selected(q: &QcResult, c: &Config) -> Result<Vec<usize>> {
         .collect())
 }
 
+fn regression_numeric<'a>(q: &QcResult, c: &'a Config) -> Result<BTreeMap<&'a String, Vec<f64>>> {
+    let mut numeric = BTreeMap::new();
+    for name in &c.regress {
+        let v = match name.as_str() {
+            "n_counts" => q.cell_qc.n_counts.clone(),
+            "n_genes" => q.cell_qc.n_genes.iter().map(|&x| x as f64).collect(),
+            "pct_mt" => q.cell_qc.pct_mt.iter().map(|&x| x as f64).collect(),
+            _ => match q.dataset.cell_metadata().column(name) {
+                Some(Column::Categorical(_)) => continue,
+                Some(Column::Numeric(v)) => v.clone(),
+                Some(Column::Integer(v)) => v.iter().map(|&x| x as f64).collect(),
+                Some(Column::Unsigned(v)) => v.iter().map(|&x| x as f64).collect(),
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "missing or unsupported covariate {name}"
+                    )));
+                }
+            },
+        };
+        numeric.insert(name, v);
+    }
+    Ok(numeric)
+}
+
+fn regression_covariates<'a>(
+    q: &'a QcResult,
+    c: &'a Config,
+    numeric: &'a BTreeMap<&String, Vec<f64>>,
+) -> Result<Vec<Covariate<'a>>> {
+    c.regress
+        .iter()
+        .map(|name| {
+            if let Some(values) = numeric.get(name) {
+                Ok(Covariate::Numeric { name, values })
+            } else if let Some(Column::Categorical(v)) = q.dataset.cell_metadata().column(name) {
+                Ok(Covariate::Categorical {
+                    name,
+                    codes: v.codes(),
+                })
+            } else {
+                Err(Error::invalid("unknown covariate"))
+            }
+        })
+        .collect()
+}
+
+/// Calculate feature scaling and optional OLS diagnostics without computing PCA.
+pub fn scale_parameters(q: &QcResult, c: &Config) -> Result<(Vec<ScalingParameters>, Value)> {
+    let genes = selected(q, c)?;
+    if c.regress.is_empty() {
+        let operator = ScaledExpression::new(q.dataset.matrix(), &genes, c.scaling)?;
+        Ok((operator.parameters().to_vec(), json!({"regression":null})))
+    } else {
+        let numeric = regression_numeric(q, c)?;
+        let covariates = regression_covariates(q, c, &numeric)?;
+        let operator = RegressedExpression::new(
+            q.dataset.matrix(),
+            &genes,
+            &covariates,
+            c.scaling,
+            c.regression,
+        )?;
+        Ok((
+            operator.parameters().to_vec(),
+            json!({"regression":operator.diagnostics()}),
+        ))
+    }
+}
+
+/// Rehydrate a compatible checkpoint and restore feature metadata.
+pub fn resume_projection(
+    path: &std::path::Path,
+    qc: &mut QcResult,
+    config: &Config,
+) -> Result<(Vec<ScalingParameters>, Value)> {
+    let output = checkpoint::resume(path, qc, config)?;
+    attach_parameters(qc, &output.0)?;
+    Ok(output)
+}
+
 pub fn project(q: &mut QcResult, c: &Config) -> Result<(Vec<ScalingParameters>, Value)> {
     let genes = selected(q, c)?;
     let plan = OperatorPcaConfig {
@@ -307,43 +387,8 @@ pub fn project(q: &mut QcResult, c: &Config) -> Result<(Vec<ScalingParameters>, 
             pca::run_operator_pca(&op, &genes, plan)?,
         )
     } else {
-        let mut numeric = BTreeMap::new();
-        for name in &c.regress {
-            let v = match name.as_str() {
-                "n_counts" => q.cell_qc.n_counts.clone(),
-                "n_genes" => q.cell_qc.n_genes.iter().map(|&x| x as f64).collect(),
-                "pct_mt" => q.cell_qc.pct_mt.iter().map(|&x| x as f64).collect(),
-                _ => match q.dataset.cell_metadata().column(name) {
-                    Some(Column::Categorical(_)) => continue,
-                    Some(Column::Numeric(v)) => v.clone(),
-                    Some(Column::Integer(v)) => v.iter().map(|&x| x as f64).collect(),
-                    Some(Column::Unsigned(v)) => v.iter().map(|&x| x as f64).collect(),
-                    _ => {
-                        return Err(Error::invalid(format!(
-                            "missing or unsupported covariate {name}"
-                        )));
-                    }
-                },
-            };
-            numeric.insert(name, v);
-        }
-        let cov = c
-            .regress
-            .iter()
-            .map(|name| {
-                if let Some(values) = numeric.get(name) {
-                    Ok(Covariate::Numeric { name, values })
-                } else if let Some(Column::Categorical(v)) = q.dataset.cell_metadata().column(name)
-                {
-                    Ok(Covariate::Categorical {
-                        name,
-                        codes: v.codes(),
-                    })
-                } else {
-                    Err(Error::invalid("unknown covariate"))
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let numeric = regression_numeric(q, c)?;
+        let cov = regression_covariates(q, c, &numeric)?;
         let op =
             RegressedExpression::new(q.dataset.matrix(), &genes, &cov, c.scaling, c.regression)?;
         pipeline::log_step("regress-scale", start, "");
@@ -414,9 +459,7 @@ fn analyze(
     let (mut qc, filter) = preprocess(data, &config)?;
     mark("preprocessing");
     let (scaling, diagnostics) = if let Some(path) = resume {
-        let result = checkpoint::resume(path, &mut qc, &config)?;
-        attach_parameters(&mut qc, &result.0)?;
-        result
+        resume_projection(path, &mut qc, &config)?
     } else {
         project(&mut qc, &config)?
     };
