@@ -7,6 +7,7 @@ pub mod embedding;
 pub mod error;
 pub mod export;
 pub mod filter;
+pub mod geometry_cli;
 pub mod graph;
 pub mod hvg;
 pub mod input;

@@ -26,10 +26,14 @@ mod pseudobulk_command;
 #[path = "commands/analyze.rs"]
 mod analyze_command;
 
+#[path = "commands/geometry.rs"]
+mod geometry_command;
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Geometry(args) => geometry_command::run(args)?,
         Command::Analyze(args) => analyze_command::run(*args)?,
         Command::Markers(args) => markers_command::run(args)?,
         Command::Pseudobulk(args) => pseudobulk_command::run(args)?,

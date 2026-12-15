@@ -20,6 +20,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    #[command(flatten)]
+    Geometry(crate::geometry_cli::Geometry),
     /// Analyze raw counts using sequential QC, PCA, graphs, clustering and embeddings.
     Analyze(Box<AnalyzeArgs>),
     Load {
