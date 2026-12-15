@@ -5,11 +5,16 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
 
 # Cancel superseded runs on the same ref (saves CI minutes when a PR is
 # force-pushed or a branch gets new commits).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.revision || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,6 +34,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
 
       - name: Install Rust 1.100.1 with rustfmt and clippy
         uses: dtolnay/rust-toolchain@1.100.1
@@ -52,6 +59,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
@@ -85,6 +94,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
 
       - name: Install Rust 1.100.1
         uses: dtolnay/rust-toolchain@1.100.1
@@ -126,6 +137,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
 
       - name: Install Rust 1.100.1
         uses: dtolnay/rust-toolchain@1.100.1
@@ -185,3 +198,15 @@ jobs:
           Rscript tests/h5ad_interop.R ./target/release/kira-scg
           Rscript tests/hvg_seurat.R ./target/release/kira-scg
           Rscript tests/markers_interop.R ./target/release/kira-scg
+
+  package:
+    name: Verify release package
+    if: inputs.revision != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: cargo package --locked --package kira-scg
