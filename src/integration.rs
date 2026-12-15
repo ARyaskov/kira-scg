@@ -504,7 +504,15 @@ impl<'a> Transfer<'a> {
     }
 
     fn vote(&self, point: &[f64], skip: Option<usize>) -> Option<(usize, f64)> {
-        let neighbors = nearest(point, &self.points, self.k, skip);
+        let mut neighbors = nearest(point, &self.points, self.k, skip);
+        // Stop at the first clear break in local scale. Apply the same rule
+        // to held-out reference votes and queries, without consulting labels.
+        if let Some(edge) = neighbors
+            .windows(2)
+            .position(|pair| pair[1].distance > std::f64::consts::SQRT_2 * pair[0].distance)
+        {
+            neighbors.truncate(edge + 1);
+        }
         let closest = neighbors.first()?.distance;
         let mut votes = BTreeMap::new();
         let mut total = 0.0;

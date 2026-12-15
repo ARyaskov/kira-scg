@@ -2,16 +2,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
         let root =
             std::env::temp_dir().join(format!("kira-integration-{}-{nonce}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -167,4 +165,46 @@ fn public_integration_rejects_invalid_compound_joins_before_writing() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("duplicate cell key"));
     assert!(!fixture.0.join("out").exists());
+}
+
+#[test]
+fn separated_pair_is_supported_even_when_the_vote_window_spans_a_larger_class() {
+    let fixture = Fixture::new();
+    let mut coordinates = String::from("batch_id\tcell_id\tx\nquery\ta\t0\n");
+    let mut metadata = String::from("batch_id\tcell_id\tlabel\n");
+    // With either rare cell left out, the only peer is closer than every
+    // other class, but 14 distant votes would outnumber the single peer.
+    for i in 0..18 {
+        let x = if i < 2 {
+            i as f64
+        } else {
+            4.0 + i as f64 / 20.0
+        };
+        let class = if i < 2 { "pair" } else { "cloud" };
+        coordinates.push_str(&format!("ref\tc{i}\t{x}\n"));
+        metadata.push_str(&format!("ref\tc{i}\t{class}\n"));
+    }
+    fixture.put("coordinates.tsv", &coordinates);
+    fixture.put("metadata.tsv", &metadata);
+    assert!(fixture.command("out").status().unwrap().success());
+    let calls = rows(&fixture.0.join("out/labels.tsv"));
+    assert_eq!(calls[&key("query", "a")], ["pair", "0.75", "transferred"]);
+}
+
+#[test]
+fn local_voting_preserves_coincident_conflicts_and_rejects_singletons() {
+    for (idx, label, status) in [(0, "B", "ambiguous_vote"), (1, "A", "uncalibrated_label")] {
+        let fixture = Fixture::new();
+        fixture.put(
+            "coordinates.tsv",
+            &format!("batch_id\tcell_id\tx\nref\ta\t0\nref\tb\t{idx}\nref\tc\t3\nquery\ta\t0\n"),
+        );
+        fixture.put(
+            "metadata.tsv",
+            &format!("batch_id\tcell_id\tlabel\nref\tc\tA\nref\tb\t{label}\nref\ta\tC\n"),
+        );
+        assert!(fixture.command("out").status().unwrap().success());
+        let calls = rows(&fixture.0.join("out/labels.tsv"));
+        assert_eq!(calls[&key("query", "a")], ["", "0.0", status]);
+    }
 }

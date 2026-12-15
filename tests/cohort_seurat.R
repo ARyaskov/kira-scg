@@ -38,10 +38,11 @@ if (mode == "sct") {
     writeLines(colnames(z), file.path(out,"sct_cells.txt"))
     writeBin(as.numeric(z), file.path(out,"residuals.bin"), endian="little")
     print(dim(z))
-} else if (mode == "transfer") {
+} else if (mode %in% c("transfer", "transfer-reverse")) {
     truth <- read.delim(file.path(dirname(dir),"truth.tsv"), colClasses="character")
     stopifnot(identical(truth$id, ids))
-    train <- truth$batch_id == "human1"
+    reference <- if (mode == "transfer") "human1" else "human2"
+    train <- truth$batch_id == reference
     ref <- CreateSeuratObject(counts[,train])
     query <- CreateSeuratObject(counts[,!train])
     ref <- FindVariableFeatures(NormalizeData(ref,verbose=FALSE),verbose=FALSE)

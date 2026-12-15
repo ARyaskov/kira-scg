@@ -51,7 +51,14 @@ cells beyond anchor support retain their original coordinates. Reference
 coordinates stay fixed.
 
 For each supported query cell, up to `--transfer-k` labeled reference neighbors
-(default 15) vote by inverse distance. If there are coincident reference
+(default 15) vote by inverse distance. Treat this rank as an upper bound. Stop before
+the first neighbor whose squared distance exceeds twice that of its
+predecessor. This scale-independent gap can separate a small local group
+from an abundant, more distant one. The same truncation applies to both
+leave-one-out calibration and query votes. No marker names, reference
+frequencies or query labels determine the cutoff. A large gap can leave a
+single voter, so inspect both errors and abstentions on independent data.
+If there are coincident reference
 neighbors, only the selected coincident neighbors vote. Leave-one-out reference
 predictions estimate class-specific precision in vote-share bands. The
 confidence is the smaller of the query vote share and the add-one-smoothed
@@ -94,3 +101,49 @@ reference cells against query cells, anchor positions against one another,
 and labeled reference cells against one another during calibration. Runtime
 grows quadratically in the sizes of those sets when they grow together. Start
 with compact shared PCs for moderate-sized cohorts.
+
+## Transfer sensitivity check
+
+Use the donor inputs and fixed, unsupervised joint projection from the
+[cohort comparison](COHORT_VALIDATION.md). Repeat in both directions, using
+only the reference donor's labels in the CLI metadata. Rare means at most
+1% of the labeled reference. That cutoff applies only to evaluation.
+Recall counts missing calls as misses. Macro recall averages recall over
+rare types present in the query, giving each such type equal weight.
+
+| Reference | Method | Rare hits / cells | Rare calls | Rare macro recall | Correct / all | Errors | No call | Macro F1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| human1 | 66626d3 | 25 / 36 | 25 | 38.82% | 1,596 / 1,724 | 10 | 118 | 0.6904 |
+| human1 | Adaptive | 34 / 36 | 35 | 88.82% | 1,664 / 1,724 | 13 | 47 | 0.8774 |
+| human1 | Seurat 6.0.1 | 33 / 36 | 35 | 70.00% | 1,649 / 1,724 | 75 | 0 | 0.8127 |
+| human2 | 66626d3 | 21 / 152 | 21 | 32.14% | 1,701 / 1,937 | 123 | 113 | 0.6619 |
+| human2 | Adaptive | 26 / 152 | 26 | 58.81% | 1,711 / 1,937 | 136 | 90 | 0.7861 |
+| human2 | Seurat 6.0.1 | 29 / 152 | 29 | 66.67% | 1,783 / 1,937 | 154 | 0 | 0.8191 |
+
+Rare precision is rare hits divided by rare calls. For human1 as reference
+it was 25/25 before, 34/35 after and 33/35 in Seurat. For human2 it was
+100% for all three methods despite much lower recall.
+
+With human1 as reference, all six Schwann cells and both T cells were
+recovered, previously zero. In reverse, three acinar reference cells
+represented 110 query cells. Neither method recovered any of those 110.
+Both directions trade fewer abstentions for more errors. The directions
+reuse two donors and are not independent cohorts. The Rust methods share
+identical corrected coordinates. Seurat uses reference-only PCA, so its
+comparison includes projection differences.
+
+Save the release executable at revision 66626d3 as `BEFORE` and set
+`AFTER` to the new release executable. With the same environment as the
+cohort comparison, run the following from the checkout.
+
+```bash
+DATA=target/cohort-inputs
+OUT=target/robust-validation
+for mode in transfer transfer-reverse; do
+  Rscript --vanilla tests/cohort_seurat.R "$mode" "$DATA/pancreas" "$OUT/$mode-r"
+done
+python3 tests/transfer_validation.py --data "$DATA" --out "$OUT" \
+  --joint target/six-validation/joint.tsv --before "$BEFORE" --after "$AFTER"
+```
+
+The script writes per-type denominators, calls and hits to `transfer.json`.
