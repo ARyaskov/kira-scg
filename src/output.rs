@@ -111,10 +111,13 @@ pub fn prepare_output_paths(directory: &Path, outputs: &[PathBuf], inputs: &[&Pa
 
 pub fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     write_atomic(path, |temporary| {
-        let mut file = fs::File::create(temporary).map_err(|error| Error::io(path, error))?;
-        serde_json::to_writer_pretty(&file, value)
+        let file = fs::File::create(temporary).map_err(|error| Error::io(path, error))?;
+        let mut file = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut file, value)
             .map_err(|error| Error::invalid(format!("JSON write error: {error}")))?;
         file.flush().map_err(|error| Error::io(path, error))?;
-        file.sync_all().map_err(|error| Error::io(path, error))
+        file.get_ref()
+            .sync_all()
+            .map_err(|error| Error::io(path, error))
     })
 }
