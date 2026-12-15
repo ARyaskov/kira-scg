@@ -173,3 +173,5 @@ pub fn filter_dataset(dataset: Dataset, keep_gene: &[bool], keep_cell: &[bool]) 
         expression,
     }))
 }
+
+pub mod sequential;
