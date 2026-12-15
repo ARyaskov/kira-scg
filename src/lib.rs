@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod annotation;
 pub mod cli;
 pub mod clustering;

@@ -1,3 +1,5 @@
+pub mod readback;
+
 use std::path::Path;
 use std::str::FromStr;
 
@@ -915,4 +917,120 @@ fn checked_string(s: &str) -> Result<VarLenUnicode> {
 #[inline]
 fn checked_strings<'a, I: IntoIterator<Item = &'a str>>(it: I) -> Result<Vec<VarLenUnicode>> {
     it.into_iter().map(checked_string).collect()
+}
+
+fn metric_name(metric: crate::neighbors::Metric) -> &'static str {
+    use crate::neighbors::Metric;
+    match metric {
+        Metric::Euclidean => "euclidean",
+        Metric::SquaredEuclidean => "squared-euclidean",
+        Metric::Manhattan => "manhattan",
+        Metric::Cosine => "cosine",
+    }
+}
+
+/// Extend the validated expression export in the same atomic transaction.
+pub fn export_analysis(path: &Path, r: &crate::analysis::AnalysisResult) -> Result<()> {
+    let n = r.qc.dataset.n_cells();
+    let n32 = i32::try_from(n).map_err(|_| Error::invalid("graph export exceeds i32"))?;
+    if r.neighbors.n_nodes() != n
+        || r.snn.n_nodes() != n
+        || r.umap.as_ref().is_some_and(|u| u.graph.n_nodes() != n)
+    {
+        return Err(Error::invalid("graph and dataset cell axes differ"));
+    }
+    write_atomic(path, |temp| {
+        export_h5ad_with_policy(temp, &r.qc, ConflictPolicy::Rename)?;
+        let file = hdf5::File::open_rw(temp).map_err(|e| Error::hdf5("analysis", e))?;
+        let group = |name: &str| {
+            file.group(name)
+                .map_err(|e| Error::hdf5("analysis group", e))
+        };
+        let create = |name: &str| {
+            file.create_group(name)
+                .map_err(|e| Error::hdf5("analysis group", e))
+        };
+        let dict = |name: &str| -> Result<hdf5::Group> {
+            let g = create(name)?;
+            set_encoding(&g, "dict", "0.1.0")?;
+            Ok(g)
+        };
+        dict("obsp")?;
+        let shape = [i64::from(n32); 2];
+        let indices = |v: &[u32]| v.iter().map(|&i| i as i32).collect::<Vec<_>>();
+        let weighted = |name: &str, g: &crate::graph::WeightedGraph| {
+            write_csr(
+                &create(name)?,
+                shape,
+                &indices(g.indices()),
+                &g.offsets().iter().map(|&i| i as i64).collect::<Vec<_>>(),
+                g.weights(),
+            )
+        };
+        weighted("obsp/snn", &r.snn)?;
+        let knn = &r.neighbors;
+        let ptr = (0..=n).map(|i| (i * knn.k()) as i64).collect::<Vec<_>>();
+        write_csr(
+            &create("obsp/distances")?,
+            shape,
+            &indices(knn.indices()),
+            &ptr,
+            knn.distances(),
+        )?;
+        let info = dict("uns/neighbors")?;
+        write_string_dataset_scalar(&info, "distances_key", "distances")?;
+        let params = dict("uns/neighbors/params")?;
+        write_dataset_scalar(&params, "n_neighbors", knn.k() as i64)?;
+        write_string_dataset_scalar(&params, "metric", metric_name(knn.metric()))?;
+        write_string_dataset_scalar(
+            &params,
+            "method",
+            &format!("{:?}", knn.method()).to_lowercase(),
+        )?;
+        let obsm = group("obsm")?;
+        let embed = |name: &str, e: &crate::embedding::EmbeddingResult| {
+            if e.n_cells != n {
+                return Err(Error::invalid("unaligned embedding"));
+            }
+            write_matrix(&obsm, name, (n, e.n_components), &e.coordinates)
+        };
+        if let Some(u) = &r.umap {
+            weighted("obsp/connectivities", &u.graph)?;
+            write_string_dataset_scalar(&info, "connectivities_key", "connectivities")?;
+            embed("X_umap", &u.embedding)?;
+            let meta = dict("uns/umap")?;
+            write_dataset(&meta, "rho", &u.rho)?;
+            write_dataset(&meta, "sigma", &u.sigma)?;
+            if let Some(c) = &r.config.umap {
+                let params = dict("uns/umap/params")?;
+                write_dataset_scalar(&params, "n_neighbors", c.n_neighbors as i64)?;
+                write_dataset_scalar(&params, "min_dist", c.min_dist)?;
+                write_dataset_scalar(&params, "spread", c.spread)?;
+                write_string_dataset_scalar(&params, "metric", metric_name(r.config.umap_metric))?;
+            }
+        }
+        if let Some(t) = &r.tsne {
+            embed("X_tsne", t)?;
+        }
+        let provenance = group("uns/kira_scg")?;
+        write_dataset_scalar(&provenance, "analysis_version", 1i32)?;
+        write_string_dataset_scalar(
+            &provenance,
+            "analysis_config",
+            &serde_json::to_string(&r.config).map_err(|e| Error::invalid(e.to_string()))?,
+        )?;
+        write_string_dataset_scalar(&provenance, "diagnostics", &r.diagnostics.to_string())?;
+        for (key, value) in [
+            ("zero_center", r.config.scaling.center),
+            (
+                "use_highly_variable",
+                !r.config.all_genes && r.config.feature_ids.is_empty(),
+            ),
+        ] {
+            file.dataset(&format!("uns/pca/params/{key}"))
+                .and_then(|d| d.write_scalar(&value))
+                .map_err(|e| Error::hdf5("pca params", e))?;
+        }
+        file.flush().map_err(|e| Error::hdf5("analysis flush", e))
+    })
 }

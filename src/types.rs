@@ -351,7 +351,6 @@ impl Dataset {
         &self.feature_metadata
     }
 
-    #[cfg(feature = "hdf5-io")]
     pub(crate) fn attach_axis_metadata(
         &mut self,
         obs: CellMetadata,
