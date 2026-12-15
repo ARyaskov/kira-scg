@@ -1,0 +1,82 @@
+# Native analysis figures
+
+The default Cargo feature `plots` enables headless SVG and PNG rendering.
+It reuses the existing compression dependency and has no graphics server,
+system font, R or Python dependency. PNG labels use a small ASCII bitmap
+font. Use SVG for metadata labels containing other scripts.
+
+The public `visualization::render` function accepts a `QcResult`, optional
+row-major embedding arrays paired with their column counts, cluster
+memberships, and marker results. Pass an empty membership slice to omit
+cluster-specific analysis. Embeddings must use the same rows and cell order
+as the retained dataset. The renderer uses the first two coordinates of each
+UMAP and t-SNE array. PCA plot axes use the zero-based `pca_components`
+pair in the plot configuration.
+
+```rust
+use kira_scg::visualization::{PlotConfig, render};
+use std::path::Path;
+
+let config = PlotConfig {
+    svg: true,
+    png: true,
+    features: vec!["GeneA".to_owned(), "ENSG000003".to_owned()],
+    label_clusters: true,
+    ..PlotConfig::default()
+};
+
+render(
+    Path::new("results/plots"),
+    &qc,
+    &cluster_ids,
+    Some((&umap_coordinates, 2)),
+    None,
+    Some(&markers),
+    &config,
+)?;
+```
+
+## Figures
+
+| Input | Output stems |
+|---|---|
+| Retained QC | `qc_violin`, `qc_total_violin`, `qc_mito_violin`, `qc_scatter`, `qc_mito_scatter` |
+| HVG results | `hvg` |
+| PCA results | `pca`, `pca_loadings`, `pca_heatmap`, `elbow`, `pca_explained_variance`, `pca_cumulative_variance` |
+| UMAP or t-SNE | `umap_clusters`, `tsne_clusters`, and corresponding cell-type and metadata figures when available |
+| Selected features | `feature_1_embedding`, `feature_1_violin`, `feature_1_ridge` and subsequent numbered figures, plus `gene_scatter` for the first two features |
+| Markers or selected features with cluster memberships | `marker_heatmap` and `marker_dotplot` |
+
+Scatter figures use a consistent cluster palette and optionally label
+cluster centroids. Color cycles after eight categories. The optional
+`color_by` field accepts a metadata column name. A `cell_type` column
+produces its own embedding figure. Gene IDs take precedence over symbols.
+Ambiguous symbols give an error.
+
+PCA heatmaps show cells at both tails of the selected score component and
+genes with positive and negative loadings. Heatmap Z-scores use the
+retained cells' active expression scale. The dot plot scales area by
+the fraction of positive active expression values and colors by group
+mean in that same scale. Set `scale_marker_heatmap: false` to show
+the original active scale instead of Z-scores. The optional
+`feature_color_limits` pair sets fixed color limits for expression
+embedding panels.
+
+Violin and ridge figures use Gaussian smoothing over a 64-bin grid.
+Pearson or tie-aware Spearman correlation uses all finite paired
+observations regardless of figure point limits. Distribution, dot plot
+and heatmap statistics use each displayed group's full expression data.
+Cells drawn on scatter plots and marker heatmaps are sampled deterministically
+by row position when a display limit applies. The figure reports the
+display count, and the analysis inputs are unchanged. Violin, ridge and
+dot plots limit the number of displayed groups to the image width.
+`cluster_order` selects which groups appear first.
+
+## Verification
+
+Run `cargo test --locked --test visualization` to check figure generation
+on a small 10x fixture. The test decodes the PNG image data, checks its
+dimensions and visible marks, verifies byte-for-byte deterministic output,
+and covers misaligned cell inputs. The PNG renderer limits the longest
+image side to 4096 pixels. It holds an RGB image and one compressed
+output buffer during encoding, then releases them before the next figure.

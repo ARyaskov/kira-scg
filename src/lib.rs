@@ -22,6 +22,8 @@ pub mod scale;
 pub mod simd;
 pub mod stats;
 pub mod types;
+#[cfg(feature = "plots")]
+pub mod visualization;
 
 pub use error::{Error, Result};
 

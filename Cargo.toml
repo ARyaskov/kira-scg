@@ -22,7 +22,8 @@ categories = [
 ]
 
 [features]
-default = ["threads", "hdf5-io"]
+default = ["threads", "hdf5-io", "plots"]
+plots = []
 threads = ["dep:rayon", "faer/rayon"]
 hdf5-io = ["dep:hdf5", "dep:hdf5-sys", "dep:ndarray"]
 
