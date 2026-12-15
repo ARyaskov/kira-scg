@@ -4,6 +4,7 @@ pub mod de;
 pub mod error;
 pub mod export;
 pub mod filter;
+pub mod graph;
 pub mod hvg;
 pub mod input;
 pub mod markers;
