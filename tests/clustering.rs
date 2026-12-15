@@ -106,3 +106,62 @@ fn louvain_final_partition_passes_independent_single_move_oracle() {
         }
     }
 }
+
+#[test]
+fn seurat_serial_louvain_matches_an_independent_weighted_graph() {
+    // Seurat 6.0.1, Seurat.nthreads=1, FindClusters(algorithm=1,
+    // resolution=1, n.start=4, n.iter=10, random.seed=42), first-seen IDs.
+    let expected = [
+        0, 1, 2, 1, 3, 2, 3, 3, 4, 2, 2, 0, 2, 2, 4, 1, 3, 4, 3, 4, 2, 1, 0, 1, 2, 2, 3, 0, 1, 1,
+    ];
+    let graph = |diagonal| {
+        let mut offsets = vec![0];
+        let mut ids = Vec::new();
+        let mut weights = Vec::new();
+        for a in 0..30 {
+            for b in 0..30 {
+                let value = ((a + b + 3) * (a * b + 7)) % 31;
+                let w = if a == b {
+                    diagonal
+                } else if value <= 5 {
+                    value
+                } else {
+                    0
+                };
+                if w != 0 {
+                    ids.push(b);
+                    weights.push(w as f32);
+                }
+            }
+            offsets.push(ids.len() as u64);
+        }
+        WeightedGraph::new(offsets, ids, weights).unwrap()
+    };
+    let cfg = ClusteringConfig {
+        method: ClusterMethod::SeuratLouvain,
+        random_starts: 4,
+        ..Default::default()
+    };
+    let a = cluster(&graph(100), &cfg, None).unwrap();
+    let b = cluster(&graph(0), &cfg, None).unwrap();
+    assert_eq!(a.memberships, b.memberships);
+    assert_eq!(a.modularity, b.modularity);
+    assert_eq!(
+        a.modularity,
+        modularity(&graph(0), &a.memberships, 1.).unwrap()
+    );
+    let mut seen = Vec::new();
+    let labels: Vec<_> = a
+        .memberships
+        .iter()
+        .map(|id| {
+            if !seen.contains(id) {
+                seen.push(*id);
+            }
+            seen.iter().position(|v| v == id).unwrap()
+        })
+        .collect();
+    assert_eq!(labels, expected);
+    assert_eq!(a.starts.len(), 4);
+    assert!(a.converged);
+}

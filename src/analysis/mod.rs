@@ -105,6 +105,7 @@ impl Default for Config {
             prune: 1. / 15.,
             loops: true,
             clustering: ClusteringConfig {
+                method: ClusterMethod::SeuratLouvain,
                 resolution: 0.5,
                 random_starts: 10,
                 ..Default::default()
@@ -196,7 +197,7 @@ impl Config {
     }
     pub fn cluster_key(&self) -> &'static str {
         match self.clustering.method {
-            ClusterMethod::Louvain => "louvain",
+            ClusterMethod::Louvain | ClusterMethod::SeuratLouvain => "louvain",
             ClusterMethod::Leiden => "leiden",
         }
     }

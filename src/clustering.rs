@@ -12,6 +12,8 @@ use crate::{Error, Result};
 pub enum ClusterMethod {
     #[default]
     Louvain,
+    /// Seurat 6 serial modularity optimizer (algorithm 1, before singleton grouping).
+    SeuratLouvain,
     Leiden,
 }
 
@@ -33,6 +35,8 @@ pub struct ClusteringConfig {
     pub seed: u64,
     pub max_passes: usize,
     pub max_levels: usize,
+    /// Maximum passes through the complete hierarchy in Seurat Louvain.
+    pub louvain_iterations: usize,
     /// Number of repeated Leiden iterations on the original graph.
     pub leiden_iterations: usize,
     /// Tolerance for local gains in undirected edge-weight units.
@@ -51,6 +55,7 @@ impl Default for ClusteringConfig {
             seed: 42,
             max_passes: 100,
             max_levels: 32,
+            louvain_iterations: 10,
             leiden_iterations: 4,
             tolerance: 1e-12,
             refinement_randomness: 0.01,
@@ -101,6 +106,18 @@ impl Level {
             weights: graph.weights().iter().copied().map(f64::from).collect(),
             degree,
             mass: vec![1.0; graph.n_nodes()],
+        }
+    }
+
+    // Seurat imports only the strict lower triangle of the original SNN.
+    // Coarsened internal edges still contribute to degree at later levels.
+    fn exclude_diagonal(&mut self) {
+        for i in 0..self.degree.len() {
+            let span = self.offsets[i]..self.offsets[i + 1];
+            if let Ok(j) = self.indices[span.clone()].binary_search(&(i as u32)) {
+                self.weights[span.start + j] = 0.;
+                self.degree[i] = self.weights[span].iter().sum();
+            }
         }
     }
 
@@ -251,8 +268,25 @@ pub fn cluster(
             "invalid clustering parameters or initial memberships",
         ));
     }
-    let original = Level::first(graph);
-    let total: f64 = original.degree.iter().sum();
+    let serial = cfg.method == ClusterMethod::SeuratLouvain;
+    if serial
+        && (cfg.objective != Objective::Modularity
+            || cfg.louvain_iterations == 0
+            || n > i32::MAX as usize)
+    {
+        return Err(Error::invalid(
+            "Seurat Louvain needs modularity, positive iterations and at most i32::MAX nodes",
+        ));
+    }
+    let mut original = Level::first(graph);
+    if serial {
+        original.exclude_diagonal();
+    }
+    let total: f64 = if serial {
+        original.weights.iter().sum()
+    } else {
+        original.degree.iter().sum()
+    };
     let initial = initial.map_or_else(|| (0..n).collect(), normalize_external);
     let gamma = match cfg.objective {
         Objective::Modularity if total > 0.0 => cfg.resolution / total,
@@ -275,8 +309,13 @@ pub fn cluster(
         .try_reserve_exact(cfg.random_starts)
         .map_err(|_| Error::invalid("cannot allocate clustering start diagnostics"))?;
     let mut best: Option<(Vec<usize>, StartDiagnostics)> = None;
+    let mut schedule = serial.then(|| SerialSchedule::new(cfg.seed));
     for start in 0..cfg.random_starts {
-        let seed = cfg.seed.wrapping_add(start as u64);
+        let seed = if serial {
+            cfg.seed
+        } else {
+            cfg.seed.wrapping_add(start as u64)
+        };
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         let mut labels = initial.clone();
         let mut passes = 0;
@@ -285,13 +324,20 @@ pub fn cluster(
         if cfg.method == ClusterMethod::Leiden {
             split_disconnected(&original, &mut labels);
         }
-        let repeats = if cfg.method == ClusterMethod::Leiden {
-            cfg.leiden_iterations
-        } else {
-            1
+        let repeats = match cfg.method {
+            ClusterMethod::Louvain => 1,
+            ClusterMethod::SeuratLouvain => cfg.louvain_iterations,
+            ClusterMethod::Leiden => cfg.leiden_iterations,
         };
         for iteration in 0..repeats {
-            let run = hierarchy(&original, labels.clone(), gamma, cfg, &mut rng);
+            let run = hierarchy(
+                &original,
+                labels.clone(),
+                gamma,
+                cfg,
+                &mut rng,
+                schedule.as_mut(),
+            );
             passes += run.passes;
             levels += run.levels;
             converged =
@@ -311,7 +357,9 @@ pub fn cluster(
         };
         if best.as_ref().is_none_or(|(previous, result)| {
             summary.objective_value > result.objective_value
-                || (summary.objective_value == result.objective_value && labels < *previous)
+                || (!serial
+                    && summary.objective_value == result.objective_value
+                    && labels < *previous)
         }) {
             best = Some((labels, summary.clone()));
         }
@@ -336,6 +384,54 @@ pub fn cluster(
     })
 }
 
+/// Java-compatible 48-bit stream and full-range swaps used by Seurat's
+/// serial optimizer. One stream spans all restarts, levels and iterations.
+struct SerialSchedule(u64);
+
+impl SerialSchedule {
+    const MULTIPLIER: u64 = 0x5deece66d;
+    const MASK: u64 = (1 << 48) - 1;
+
+    fn new(seed: u64) -> Self {
+        Self((seed ^ Self::MULTIPLIER) & Self::MASK)
+    }
+
+    fn index(&mut self, bound: usize) -> usize {
+        let bound = bound as u64;
+        loop {
+            self.0 = self.0.wrapping_mul(Self::MULTIPLIER).wrapping_add(11) & Self::MASK;
+            let bits = self.0 >> 17;
+            if bound.is_power_of_two() {
+                return ((bound * bits) >> 31) as usize;
+            }
+            let index = bits % bound;
+            if bits - index + bound <= 1 << 31 {
+                return index as usize;
+            }
+        }
+    }
+}
+
+// The next level's node indices determine its seeded traversal. Preserve
+// cluster ID order instead of renumbering by first occurrence.
+fn compact_ordered(labels: &mut [usize], max: usize) -> usize {
+    let mut map = vec![usize::MAX; max];
+    for &label in labels.iter() {
+        map[label] = 0;
+    }
+    let mut next = 0;
+    for label in &mut map {
+        if *label != usize::MAX {
+            *label = next;
+            next += 1;
+        }
+    }
+    for label in labels {
+        *label = map[*label];
+    }
+    next
+}
+
 struct HierarchyResult {
     labels: Vec<usize>,
     passes: usize,
@@ -349,6 +445,7 @@ fn hierarchy(
     gamma: f64,
     cfg: &ClusteringConfig,
     rng: &mut impl Rng,
+    mut schedule: Option<&mut SerialSchedule>,
 ) -> HierarchyResult {
     let n = partition.len();
     let mut membership: Vec<_> = (0..n).collect();
@@ -366,19 +463,31 @@ fn hierarchy(
         } else {
             &graph.mass
         };
-        let (used, settled) = local_move(graph, attributes, &mut partition, gamma, cfg, rng);
+        let (used, settled) = local_move(
+            graph,
+            attributes,
+            &mut partition,
+            gamma,
+            cfg,
+            rng,
+            schedule.as_deref_mut(),
+        );
         local_converged &= settled;
         passes += used;
         levels += 1;
         let groups = if cfg.method == ClusterMethod::Leiden {
             split_disconnected(graph, &mut partition)
+        } else if schedule.is_some() {
+            compact_ordered(&mut partition, count)
         } else {
             compact(&mut partition, count)
         };
         for (label, &node) in labels.iter_mut().zip(&membership) {
             *label = partition[node];
         }
-        compact(&mut labels, count);
+        if schedule.is_none() {
+            compact(&mut labels, count);
+        }
         let mut refined = if cfg.method == ClusterMethod::Leiden {
             refine(graph, attributes, &partition, gamma, cfg, rng)
         } else {
@@ -427,6 +536,7 @@ fn local_move(
     gamma: f64,
     cfg: &ClusteringConfig,
     rng: &mut impl Rng,
+    schedule: Option<&mut SerialSchedule>,
 ) -> (usize, bool) {
     let n = labels.len();
     let mut total = volumes(labels, attr);
@@ -438,8 +548,20 @@ fn local_move(
     let mut order: Vec<_> = (0..n).collect();
     let mut adjacent = vec![0.0; n];
     let mut touched = Vec::new();
+    let serial = schedule.is_some();
+    if let Some(stream) = schedule {
+        if n <= 1 {
+            return (0, true);
+        }
+        for i in 0..n {
+            order.swap(i, stream.index(n));
+        }
+    }
+    let mut stable = 0;
     for pass in 1..=cfg.max_passes {
-        order.shuffle(rng);
+        if !serial {
+            order.shuffle(rng);
+        }
         let mut moves = 0;
         for &node in &order {
             let prior = labels[node];
@@ -459,18 +581,30 @@ fn local_move(
                 total[prior] = 0.0;
                 empty.push(prior);
             }
-            let quality = |group: usize| adjacent[group] - gamma * attr[node] * total[group];
+            let quality = |group: usize| {
+                let penalty = if serial {
+                    attr[node] * total[group] * gamma
+                } else {
+                    gamma * attr[node] * total[group]
+                };
+                adjacent[group] - penalty
+            };
             let mut best = prior;
             let stay = quality(prior);
             let mut best_quality = stay;
             for target in touched.iter().copied().chain(empty.last().copied()) {
                 let value = quality(target);
-                if value > best_quality {
+                if value > best_quality
+                    || (serial && value == best_quality && value > 0. && target < best)
+                {
                     best = target;
                     best_quality = value;
                 }
             }
-            if best_quality - stay <= cfg.tolerance {
+            if serial && best_quality <= 0. {
+                // The vertex can always reclaim an unused singleton.
+                best = *empty.last().expect("a removed vertex leaves a free label");
+            } else if !serial && best_quality - stay <= cfg.tolerance {
                 best = prior;
             }
             if size[best] == 0 {
@@ -483,6 +617,12 @@ fn local_move(
             moves += usize::from(best != prior);
             for group in touched.drain(..) {
                 adjacent[group] = 0.0;
+            }
+            if serial {
+                stable = if best == prior { stable + 1 } else { 1 };
+                if stable == n {
+                    return (pass, true);
+                }
             }
         }
         if moves == 0 {
