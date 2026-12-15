@@ -102,6 +102,15 @@ fn input_identity(qc: &QcResult, config: &Config) -> Result<u64> {
             u8::from(cfg!(feature = "threads")),
         ],
     );
+    // Krylov width depends on the configured workspace. Do not silently
+    // accept a final-iterate checkpoint or one from a different budget.
+    if config.krylov_pca && !config.exact_pca {
+        hash(&mut state, b"block-krylov-v1");
+        hash(
+            &mut state,
+            &(config.memory_budget_bytes as u64).to_le_bytes(),
+        );
+    }
     if let Some(clip) = config.scaling.clip_max {
         hash(&mut state, &clip.to_le_bytes());
     }

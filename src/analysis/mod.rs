@@ -49,6 +49,7 @@ pub struct Config {
     pub power_iters: usize,
     pub oversample: usize,
     pub exact_pca: bool,
+    pub krylov_pca: bool,
     pub weight_scores: bool,
     pub neighbors: NeighborConfig,
     pub prune: f64,
@@ -96,6 +97,7 @@ impl Default for Config {
             power_iters: 5,
             oversample: 20,
             exact_pca: false,
+            krylov_pca: true,
             weight_scores: true,
             neighbors: NeighborConfig {
                 include_self: true,
@@ -385,7 +387,11 @@ pub fn project(q: &mut QcResult, c: &Config) -> Result<(Vec<ScalingParameters>, 
         (
             op.parameters().to_vec(),
             Value::Null,
-            pca::run_operator_pca(&op, &genes, plan)?,
+            if c.krylov_pca {
+                pca::run_krylov_pca(&op, &genes, plan)?
+            } else {
+                pca::run_operator_pca(&op, &genes, plan)?
+            },
         )
     } else {
         let numeric = regression_numeric(q, c)?;
@@ -396,7 +402,11 @@ pub fn project(q: &mut QcResult, c: &Config) -> Result<(Vec<ScalingParameters>, 
         (
             op.parameters().to_vec(),
             json!(op.diagnostics()),
-            pca::run_operator_pca(&op, &genes, plan)?,
+            if c.krylov_pca {
+                pca::run_krylov_pca(&op, &genes, plan)?
+            } else {
+                pca::run_operator_pca(&op, &genes, plan)?
+            },
         )
     };
     let k = result.pca.explained_variance.len();

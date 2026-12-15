@@ -41,6 +41,8 @@ pub struct OperatorPcaConfig {
 
 #[derive(Debug, Serialize)]
 pub struct PcaDiagnostics {
+    /// Number of orthonormal sketch columns, zero for dense SVD.
+    pub sketch_columns: usize,
     /// Number of returned singular values above the numerical tolerance.
     pub retained_numerical_rank: usize,
     pub relative_reconstruction_error: f64,
@@ -102,7 +104,18 @@ pub fn run_operator_pca(
     genes: &[usize],
     config: OperatorPcaConfig,
 ) -> Result<OperatorPcaResult> {
-    run(projection, genes, config, false)
+    run(projection, genes, config, false, false)
+}
+
+/// Retain successive power iterates in a block Krylov space. When the
+/// expanded sketch cannot fit, use the original final-iterate algorithm.
+/// Diagnostics report the actual width so callers can detect this case.
+pub fn run_krylov_pca(
+    projection: &impl LinearOperator,
+    genes: &[usize],
+    config: OperatorPcaConfig,
+) -> Result<OperatorPcaResult> {
+    run(projection, genes, config, false, true)
 }
 
 pub(super) fn run(
@@ -110,6 +123,7 @@ pub(super) fn run(
     genes: &[usize],
     config: OperatorPcaConfig,
     legacy: bool,
+    krylov: bool,
 ) -> Result<OperatorPcaResult> {
     let requested_width = config.pca.requested_width()?;
     let rows = projection.nrows();
@@ -143,6 +157,19 @@ pub(super) fn run(
         ));
     }
 
+    // Keep the original random draw, block width and number of power
+    // iterations. The expanded subspace contains the final iterate and can
+    // also resolve nearby singular vectors suppressed by power iteration.
+    let expanded = config
+        .pca
+        .power_iters
+        .checked_add(1)
+        .and_then(|blocks| width.checked_mul(blocks))
+        .filter(|&w| krylov && !config.exact && w > width && w <= rank_bound)
+        .filter(|&w| {
+            workspace(w)
+                .is_some_and(|bytes| bytes <= config.memory_budget_bytes.min(isize::MAX as usize))
+        });
     let par = parallelism();
     let (range, svd) = if config.exact {
         let matrix = projection.block(0..rows, 0..cols, config.memory_budget_bytes)?;
@@ -161,7 +188,14 @@ pub(super) fn run(
         log_step("pca-forward", started, "");
         drop(omega);
         let mut q = orthogonalize(sample);
-        for _ in 0..config.pca.power_iters {
+        let mut history = expanded.map(|w| Mat::<f64>::zeros(rows, w));
+        for step in 0..config.pca.power_iters {
+            if let Some(blocks) = &mut history {
+                blocks
+                    .as_mut()
+                    .subcols_mut(step * width, width)
+                    .copy_from(&q);
+            }
             let started = Instant::now();
             let dual = projection.transpose_multiply(&q, par)?;
             log_step("pca-transpose", started, "");
@@ -170,6 +204,11 @@ pub(super) fn run(
             let sample = projection.multiply(&z, par)?;
             log_step("pca-forward", started, "");
             q = orthogonalize(sample);
+        }
+        if let Some(mut blocks) = history {
+            let last = blocks.ncols() - width;
+            blocks.as_mut().subcols_mut(last, width).copy_from(&q);
+            q = orthogonalize(blocks);
         }
         let started = Instant::now();
         let bt = projection.transpose_multiply(&q, par)?;
@@ -266,6 +305,11 @@ pub(super) fn run(
             explained_variance_ratio,
         },
         diagnostics: PcaDiagnostics {
+            sketch_columns: if config.exact {
+                0
+            } else {
+                expanded.unwrap_or(width)
+            },
             retained_numerical_rank: singular_values
                 .iter()
                 .filter(|&&sigma| sigma > tolerance)

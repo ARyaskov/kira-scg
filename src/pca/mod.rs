@@ -1,6 +1,7 @@
 pub(crate) mod operator;
 pub use operator::{
-    LinearOperator, OperatorPcaConfig, OperatorPcaResult, PcaDiagnostics, run_operator_pca,
+    LinearOperator, OperatorPcaConfig, OperatorPcaResult, PcaDiagnostics, run_krylov_pca,
+    run_operator_pca,
 };
 pub mod randomized;
 

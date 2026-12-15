@@ -866,6 +866,22 @@ fn analysis_config_replays_and_rejects_invalid_ranges() {
             fs::read(dir.join("again").join(path)).unwrap()
         );
     }
+    let mut changed: serde_json::Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+    changed["krylov_pca"] = false.into();
+    let other = dir.join("other-solver.json");
+    fs::write(&other, serde_json::to_vec(&changed).unwrap()).unwrap();
+    let incompatible = cli()
+        .args(["analyze", "--input", "tests/fixtures/clean_10x", "--config"])
+        .arg(other)
+        .arg("--resume")
+        .arg(dir.join("first/pca/checkpoint.bin"))
+        .arg("--out")
+        .arg(dir.join("incompatible"))
+        .output()
+        .unwrap();
+    assert!(!incompatible.status.success());
+    assert!(String::from_utf8_lossy(&incompatible.stderr).contains("checkpoint"));
+    assert!(!dir.join("incompatible").exists());
     let bad = cli()
         .args([
             "analyze",

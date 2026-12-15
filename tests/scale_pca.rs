@@ -374,3 +374,65 @@ fn centering_preserves_small_variation_at_large_offset() {
         1e-4,
     );
 }
+
+#[test]
+fn krylov_projection_improves_clustered_spectrum_and_respects_budget() {
+    // Singular values of a positive diagonal matrix are its diagonal.
+    let n = 64;
+    let input = Matrix::try_from_csc(
+        n,
+        n,
+        (0..=n as u64).collect(),
+        (0..n as u32).collect(),
+        (0..n).map(|i| (n - i) as f32).collect(),
+    )
+    .unwrap();
+    let genes = (0..n).collect::<Vec<_>>();
+    let op = ScaledExpression::new(
+        &input,
+        &genes,
+        ScalingConfig {
+            center: false,
+            scale: false,
+            clip_max: None,
+        },
+    )
+    .unwrap();
+    let plan = OperatorPcaConfig {
+        pca: PCAConfig {
+            components: 4,
+            oversample: 4,
+            power_iters: 3,
+        },
+        seed: 7,
+        exact: false,
+        weight_scores: true,
+        memory_budget_bytes: BUDGET,
+    };
+    let last = run_operator_pca(&op, &genes, plan).unwrap();
+    let expanded = kira_scg::pca::run_krylov_pca(&op, &genes, plan).unwrap();
+    assert_eq!(expanded.diagnostics.sketch_columns, 32);
+    assert!(
+        expanded.diagnostics.relative_reconstruction_error
+            < last.diagnostics.relative_reconstruction_error
+    );
+    for (i, (&a, &b)) in expanded
+        .singular_values
+        .iter()
+        .zip(&last.singular_values)
+        .enumerate()
+    {
+        assert!(a >= b - 1e-10 && a <= (n - i) as f64 + 1e-10);
+    }
+    let bounded = kira_scg::pca::run_krylov_pca(
+        &op,
+        &genes,
+        OperatorPcaConfig {
+            memory_budget_bytes: 100_000,
+            ..plan
+        },
+    )
+    .unwrap();
+    assert_eq!(bounded.diagnostics.sketch_columns, 8);
+    assert_eq!(bounded.pca.scores, last.pca.scores);
+}
