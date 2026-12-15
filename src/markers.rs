@@ -14,7 +14,9 @@ use crate::stats::GeneIndex;
 use crate::types::Dataset;
 use crate::{Error, Result};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[derive(
+    serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Adjustment {
     #[default]
@@ -55,7 +57,7 @@ pub fn adjust_p_values(values: &[Option<f64>], method: Adjustment) -> Result<Vec
     Ok(adjusted)
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, clap::ValueEnum)]
+#[derive(serde::Deserialize, Clone, Copy, Debug, Default, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Method {
     #[default]
@@ -63,7 +65,7 @@ pub enum Method {
     Welch,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, clap::ValueEnum)]
+#[derive(serde::Deserialize, Clone, Copy, Debug, Default, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
     #[default]
@@ -72,7 +74,7 @@ pub enum Direction {
     Negative,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, clap::ValueEnum)]
+#[derive(serde::Deserialize, Clone, Copy, Debug, Default, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum RankBy {
     #[default]
@@ -232,6 +234,18 @@ pub fn discover(
     contrasts: Contrasts,
     config: &MarkerConfig,
 ) -> Result<MarkerResults> {
+    discover_with_policy(dataset, groups, contrasts, config, MarkerPolicy::default())
+}
+pub fn discover_with_policy(
+    dataset: &Dataset,
+    groups: &GroupAssignments,
+    contrasts: Contrasts,
+    config: &MarkerConfig,
+    policy: MarkerPolicy,
+) -> Result<MarkerResults> {
+    if !(0.0..=1.).contains(&policy.min_detection_difference) {
+        return Err(Error::invalid("detection difference must be in [0,1]"));
+    }
     config.validate(dataset)?;
     let comparisons = contrasts.comparisons(groups)?;
     let mut families: Vec<_> = comparisons.iter().map(|_| Vec::<f64>::new()).collect();
@@ -258,7 +272,12 @@ pub fn discover(
         |markers| {
             for (index, &marker) in markers.iter().enumerate() {
                 families[index].push(marker.log_p_value.unwrap_or(f64::NAN));
-                if !passes_filters(&marker, config) {
+                if !passes_filters(&marker, config)
+                    || (marker.effect.group.detected_fraction
+                        - marker.effect.reference.detected_fraction)
+                        .abs()
+                        < policy.min_detection_difference
+                {
                     continue;
                 }
                 if let (Some(top), Some(heaps)) = (config.top, &mut heaps) {
@@ -280,7 +299,11 @@ pub fn discover(
     log_step("markers-tests", started, "");
     let started = Instant::now();
     for (index, (contrast, mut log_p)) in output.iter_mut().zip(families).enumerate() {
-        contrast.n_tests = log_p.iter().filter(|p| !p.is_nan()).count();
+        contrast.n_tests = if policy.all_genes_family {
+            dataset.n_genes()
+        } else {
+            log_p.iter().filter(|p| !p.is_nan()).count()
+        };
         adjust_log_p_values(&mut log_p, contrast.n_tests, config.adjustment);
         if let Some(heaps) = &mut heaps {
             contrast.markers = std::mem::take(&mut heaps[index])
@@ -528,4 +551,99 @@ fn ranking_key(marker: &Marker, config: &MarkerConfig) -> f64 {
         RankBy::Auroc => marker.auroc.map(|auc| orient(auc - 0.5)),
     };
     key.unwrap_or(f64::NEG_INFINITY)
+}
+
+/// Additional filters for cluster comparisons. Keep the legacy family by default.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MarkerPolicy {
+    pub min_detection_difference: f64,
+    pub all_genes_family: bool,
+}
+
+/// Build aligned categorical assignments directly from a partition. Supplying
+/// sets pools their members and masks cells outside both sets.
+pub fn partition_groups(
+    labels: &[u32],
+    sets: Option<(&[u32], &[u32])>,
+    minimum: usize,
+) -> Result<GroupAssignments> {
+    use crate::metadata::{Categorical, CellMetadata, Column};
+    use std::collections::{BTreeMap, BTreeSet};
+    let present: BTreeSet<_> = labels.iter().copied().collect();
+    let mut lookup = BTreeMap::new();
+    let categories = if let Some((left, right)) = sets {
+        for (code, set) in [(0, left), (1, right)] {
+            if set.is_empty() {
+                return Err(Error::invalid("empty cluster selection"));
+            }
+            for &label in set {
+                if !present.contains(&label) || lookup.insert(label, code).is_some() {
+                    return Err(Error::invalid(
+                        "cluster sets must be present, distinct and disjoint",
+                    ));
+                }
+            }
+        }
+        vec!["selected".to_owned(), "reference".to_owned()]
+    } else {
+        present
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| {
+                lookup.insert(n, i as i32);
+                n.to_string()
+            })
+            .collect()
+    };
+    let codes = labels
+        .iter()
+        .map(|label| lookup.get(label).copied().unwrap_or(-1))
+        .collect();
+    let mut meta = CellMetadata::new(labels.len());
+    meta.insert(
+        "cluster".into(),
+        Column::Categorical(Categorical::new(categories, codes, false)?),
+    )?;
+    meta.group_by(&["cluster"], minimum)
+}
+
+pub fn seurat_markers() -> MarkerConfig {
+    MarkerConfig {
+        method: Method::Wilcoxon,
+        alternative: Alternative::TwoSided,
+        tie_correction: true,
+        continuity_correction: false,
+        p_value: RankPValueOptions {
+            method: PValueMethod::Asymptotic,
+            ..Default::default()
+        },
+        index_memory_mb: 256,
+        fold_change: Some(EffectConfig {
+            convention: crate::de::FoldChange::Seurat,
+            pseudocount: 1.,
+        }),
+        adjustment: Adjustment::Bonferroni,
+        direction: Direction::Positive,
+        rank_by: RankBy::PValue,
+        min_detected: 0.1,
+        min_log2_fold_change: 0.25,
+        top: Some(20),
+    }
+}
+
+#[cfg(test)]
+mod partition_tests {
+    use super::*;
+    #[test]
+    fn pooled_groups_are_disjoint_and_exclude_other_cells() {
+        let labels = [7, 9, 2, 4, 8, 2];
+        let g = partition_groups(&labels, Some((&[7, 2], &[4, 8])), 2).unwrap();
+        assert_eq!(
+            g.iter().collect::<Vec<_>>(),
+            [Some(0), None, Some(0), Some(1), Some(1), Some(0)]
+        );
+        assert!(partition_groups(&labels, Some((&[7, 2], &[2])), 1).is_err());
+        assert!(partition_groups(&labels, Some((&[7], &[2])), 2).is_err());
+    }
 }
