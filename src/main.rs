@@ -37,6 +37,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Integrate(args) => kira_scg::integration::run(args)?,
         Command::Sct(args) => kira_scg::sct::run(args)?,
         Command::Scale(args) => expression_command::run(*args, Stage::Scale)?,
         Command::Pca(args) => expression_command::run(*args, Stage::Pca)?,

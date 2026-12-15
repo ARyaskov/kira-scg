@@ -11,6 +11,7 @@ pub mod geometry_cli;
 pub mod graph;
 pub mod hvg;
 pub mod input;
+pub mod integration;
 pub mod markers;
 pub mod metadata;
 pub mod neighbors;

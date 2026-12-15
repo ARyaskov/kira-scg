@@ -20,6 +20,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Correct shared coordinates and transfer reference labels between batches.
+    Integrate(crate::integration::Args),
     /// Fit depth-offset negative binomial models and export Pearson residuals.
     Sct(crate::sct::Args),
     #[command(flatten)]
