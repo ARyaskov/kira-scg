@@ -43,6 +43,26 @@ pub fn export_with_layers(
     policy: ConflictPolicy,
     layers: &[(String, Dataset)],
 ) -> Result<()> {
+    export_expression(path, result, policy, layers, None)
+}
+
+/// Write a resolved analysis projection, including its actual PCA options.
+pub fn export_projection(
+    path: &Path,
+    result: &QcResult,
+    config: &crate::analysis::Config,
+    policy: ConflictPolicy,
+) -> Result<()> {
+    export_expression(path, result, policy, &[], Some(config))
+}
+
+fn export_expression(
+    path: &Path,
+    result: &QcResult,
+    policy: ConflictPolicy,
+    layers: &[(String, Dataset)],
+    config: Option<&crate::analysis::Config>,
+) -> Result<()> {
     validate_result(result)?;
     let dataset = &result.dataset;
     write_atomic(path, |temporary| {
@@ -103,7 +123,7 @@ pub fn export_with_layers(
         write_var(&file, dataset, &result.gene_qc, result.hvg.as_ref(), policy)?;
         write_uns(&file, &result.summary, dataset)?;
         if let Some(pca) = &result.pca {
-            write_pca(&file, dataset, pca)?;
+            write_pca(&file, dataset, pca, config)?;
         }
         file.close().map_err(|error| Error::hdf5("close", error))
     })
@@ -357,10 +377,13 @@ fn validate_result(result: &QcResult) -> Result<()> {
                 "PCA scores do not match cell and component dimensions",
             ));
         }
+        let mut unique_pca_genes = std::collections::HashSet::with_capacity(pca.genes.len());
         if genes.checked_mul(components).is_none()
             || pca.genes.len().checked_mul(components) != Some(pca.components.len())
-            || pca.genes.iter().any(|&gene| gene >= genes)
-            || !pca.genes.is_sorted_by(|a, b| a < b)
+            || pca
+                .genes
+                .iter()
+                .any(|&gene| gene >= genes || !unique_pca_genes.insert(gene))
         {
             return Err(Error::invalid(
                 "PCA loadings do not match their gene indices",
@@ -451,8 +474,25 @@ fn write_csr<T: hdf5::H5Type>(
         return Err(Error::invalid("CSR values and indices lengths differ"));
     }
     write_dataset(x, "data", values)?;
-    write_dataset(x, "indices", indices)?;
-    write_dataset(x, "indptr", indptr)?;
+    // AnnData can preserve mixed index widths, but in-place SciPy kernels
+    // require the row pointers and column indices to share one signed dtype.
+    if i32::try_from(indices.len()).is_ok() && shape.iter().all(|&n| i32::try_from(n).is_ok()) {
+        let ptr = indptr
+            .iter()
+            .copied()
+            .map(i32::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::invalid("invalid CSR pointer"))?;
+        write_dataset(x, "indices", indices)?;
+        write_dataset(x, "indptr", &ptr)?;
+    } else {
+        write_dataset(
+            x,
+            "indices",
+            &indices.iter().copied().map(i64::from).collect::<Vec<_>>(),
+        )?;
+        write_dataset(x, "indptr", indptr)?;
+    }
     x.new_attr::<i64>()
         .shape([2])
         .create("shape")
@@ -640,7 +680,12 @@ fn write_gene_columns(var: &hdf5::Group, genes: &[Gene]) -> Result<()> {
     write_dataset(var, "mt", &mito)
 }
 
-fn write_pca(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<()> {
+fn write_pca(
+    file: &hdf5::File,
+    dataset: &Dataset,
+    pca: &PCAResult,
+    config: Option<&crate::analysis::Config>,
+) -> Result<()> {
     let k = pca.explained_variance.len();
     let obsm = file
         .create_group("obsm")
@@ -671,8 +716,26 @@ fn write_pca(file: &hdf5::File, dataset: &Dataset, pca: &PCAResult) -> Result<()
         .create_group("params")
         .map_err(|error| Error::hdf5("uns/pca/params", error))?;
     set_encoding(&params, "dict", "0.1.0")?;
-    write_dataset_scalar(&params, "zero_center", true)?;
-    write_dataset_scalar(&params, "use_highly_variable", true)
+    write_dataset_scalar(
+        &params,
+        "zero_center",
+        config.is_none_or(|c| c.scaling.center),
+    )?;
+    write_dataset_scalar(
+        &params,
+        "use_highly_variable",
+        config.is_none_or(|c| !c.all_genes && c.feature_ids.is_empty()),
+    )?;
+    if let Some(c) = config {
+        write_dataset_scalar(&params, "scale", c.scaling.scale)?;
+        write_dataset_scalar(&params, "exact", c.exact_pca)?;
+        write_dataset_scalar(&params, "seed", c.seed)?;
+        write_dataset_scalar(&params, "weight_scores", c.weight_scores)?;
+        if let Some(clip) = c.scaling.clip_max {
+            write_dataset_scalar(&params, "clip_max", clip)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_matrix(
@@ -940,7 +1003,7 @@ pub fn export_analysis(path: &Path, r: &crate::analysis::AnalysisResult) -> Resu
         return Err(Error::invalid("graph and dataset cell axes differ"));
     }
     write_atomic(path, |temp| {
-        export_h5ad_with_policy(temp, &r.qc, ConflictPolicy::Rename)?;
+        export_projection(temp, &r.qc, &r.config, ConflictPolicy::Rename)?;
         let file = hdf5::File::open_rw(temp).map_err(|e| Error::hdf5("analysis", e))?;
         let group = |name: &str| {
             file.group(name)
