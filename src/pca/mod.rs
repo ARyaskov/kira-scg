@@ -1,3 +1,7 @@
+pub(crate) mod operator;
+pub use operator::{
+    LinearOperator, OperatorPcaConfig, OperatorPcaResult, PcaDiagnostics, run_operator_pca,
+};
 pub mod randomized;
 
 #[derive(Debug, Clone, Copy)]
