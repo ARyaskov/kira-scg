@@ -8,7 +8,7 @@ use flate2::{Compression, write::ZlibEncoder};
 
 use crate::{Error, Result};
 
-use super::PlotConfig;
+use super::{PlotConfig, Theme, pdf::Pdf};
 
 pub(super) type Color = [u8; 3];
 pub(super) const INK: Color = [40, 46, 55];
@@ -19,27 +19,50 @@ pub(super) struct Canvas {
     height: u32,
     svg: Option<String>,
     pixels: Option<Vec<u8>>,
+    pdf: Option<Pdf>,
+    opacity: f64,
+    theme: Theme,
 }
 
 impl Canvas {
     pub fn new(config: &PlotConfig) -> Self {
-        let width = config.width;
-        let height = config.height;
-        let svg = config.svg.then(|| format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\"><rect width=\"100%\" height=\"100%\" fill=\"white\"/>\n"
-        ));
-        let pixels = config
-            .png
-            .then(|| vec![255; width as usize * height as usize * 3]);
+        Self::sized(config, config.width, config.height)
+    }
+
+    pub fn sized(config: &PlotConfig, width: u32, height: u32) -> Self {
         Self {
             width,
             height,
-            svg,
-            pixels,
+            svg: config.svg.then(String::new),
+            pixels: config
+                .png
+                .then(|| vec![255; width as usize * height as usize * 3]),
+            pdf: config.pdf.then(|| Pdf::new(height)),
+            opacity: config.opacity,
+            theme: config.theme,
         }
     }
 
     pub fn color_text(&mut self, x: f64, y: f64, label: &str, color: Color) {
+        self.draw_text((x, y), label, color, 12.0, false);
+    }
+
+    pub fn heading(&mut self, x: f64, y: f64, label: &str) {
+        self.draw_text((x, y), label, INK, 15.0, true);
+    }
+
+    pub fn title(&mut self, x: f64, y: f64, label: &str) {
+        if self.theme == Theme::Classic {
+            self.text(x, y, label);
+        } else {
+            self.heading(x, y, label);
+        }
+    }
+
+    fn draw_text(&mut self, (x, y): (f64, f64), label: &str, color: Color, size: f64, bold: bool) {
+        if let Some(pdf) = &mut self.pdf {
+            pdf.text(x, y, label, color, size, bold);
+        }
         if let Some(svg) = &mut self.svg {
             let mut escaped = String::with_capacity(label.len());
             for ch in label.chars() {
@@ -54,9 +77,10 @@ impl Canvas {
                 }
             }
             let [r, g, b] = color;
+            let weight = if bold { " font-weight=\"bold\"" } else { "" };
             let _ = writeln!(
                 svg,
-                "<text x=\"{x:.2}\" y=\"{y:.2}\" fill=\"#{r:02x}{g:02x}{b:02x}\" font-family=\"sans-serif\" font-size=\"12\">{escaped}</text>"
+                "<text x=\"{x:.2}\" y=\"{y:.2}\" fill=\"#{r:02x}{g:02x}{b:02x}\" font-family=\"sans-serif\" font-size=\"{size}\"{weight}>{escaped}</text>"
             );
         }
         if self.pixels.is_none() {
@@ -80,6 +104,9 @@ impl Canvas {
     }
 
     pub fn line(&mut self, a: (f64, f64), b: (f64, f64), color: Color) {
+        if let Some(pdf) = &mut self.pdf {
+            pdf.line(a, b, color);
+        }
         let ((x1, y1), (x2, y2)) = (a, b);
         if let Some(svg) = &mut self.svg {
             let [r, g, b] = color;
@@ -104,6 +131,9 @@ impl Canvas {
     }
 
     pub fn rect(&mut self, x: f64, y: f64, width: f64, height: f64, color: Color) {
+        if let Some(pdf) = &mut self.pdf {
+            pdf.rect(x, y, width, height, color);
+        }
         if let Some(svg) = &mut self.svg {
             let [r, g, b] = color;
             let _ = writeln!(
@@ -123,6 +153,9 @@ impl Canvas {
     }
 
     pub fn point(&mut self, pos: (f64, f64), radius: f64, color: Color, opacity: f64) {
+        if let Some(pdf) = &mut self.pdf {
+            pdf.point(pos, radius, color, opacity < 1.0);
+        }
         let (x, y) = pos;
         if let Some(svg) = &mut self.svg {
             let [r, g, b] = color;
@@ -148,6 +181,9 @@ impl Canvas {
     }
 
     pub fn polygon(&mut self, vertices: &[(f64, f64)], color: Color) {
+        if let Some(pdf) = &mut self.pdf {
+            pdf.polygon(vertices, color);
+        }
         if let Some(svg) = &mut self.svg {
             let [r, g, b] = color;
             let _ = write!(svg, "<polygon fill=\"#{r:02x}{g:02x}{b:02x}\" points=\"");
@@ -201,11 +237,46 @@ impl Canvas {
         }
     }
 
-    pub fn save(self, directory: &Path, stem: &str) -> Result<()> {
-        if let Some(mut svg) = self.svg {
+    pub fn panel(&mut self, child: &Self, x: u32, y: u32) {
+        let Self { width, height, .. } = *child;
+        if let (Some(svg), Some(markup)) = (&mut self.svg, &child.svg) {
+            let _ = writeln!(
+                svg,
+                "<svg x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" overflow=\"hidden\">"
+            );
+            svg.push_str(markup);
             svg.push_str("</svg>\n");
+        }
+        if let (Some(pdf), Some(content)) = (&mut self.pdf, &child.pdf) {
+            pdf.panel(content, x, y, width, height);
+        }
+        if let (Some(pixels), Some(source)) = (&mut self.pixels, &child.pixels) {
+            let row_width = width as usize * 3;
+            for (i, row) in source.chunks_exact(row_width).enumerate() {
+                let start = ((y as usize + i) * self.width as usize + x as usize) * 3;
+                pixels[start..start + row_width].copy_from_slice(row);
+            }
+        }
+    }
+
+    pub fn save(self, directory: &Path, stem: &str) -> Result<()> {
+        if let Some(svg) = self.svg {
             let path = directory.join(format!("{stem}.svg"));
-            write_atomic(&path, |file| file.write_all(svg.as_bytes()))?;
+            let (width, height) = (self.width, self.height);
+            write_atomic(&path, |file| {
+                writeln!(
+                    file,
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img"><rect width="100%" height="100%" fill="white"/>"#
+                )?;
+                file.write_all(svg.as_bytes())?;
+                file.write_all(b"</svg>\n")
+            })?;
+        }
+        if let Some(pdf) = self.pdf {
+            let path = directory.join(format!("{stem}.pdf"));
+            write_atomic(&path, |file| {
+                pdf.write(file, self.width, self.height, self.opacity)
+            })?;
         }
         if let Some(pixels) = self.pixels {
             let path = directory.join(format!("{stem}.png"));

@@ -1,7 +1,9 @@
-//! Headless SVG and PNG reports for retained single-cell analysis results.
+//! Headless SVG, PNG and PDF reports for retained single-cell analysis results.
 
 mod canvas;
 mod distribution;
+mod layout;
+mod pdf;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,7 +22,7 @@ use crate::{
 };
 use canvas::{Canvas, Color, INK, blend};
 
-const PALETTE: [Color; 8] = [
+const CLASSIC_PALETTE: [Color; 8] = [
     [0, 114, 178],
     [213, 94, 0],
     [0, 158, 115],
@@ -32,11 +34,58 @@ const PALETTE: [Color; 8] = [
 ];
 const MISSING: Color = [188, 192, 201];
 
-fn category(id: u32) -> Color {
-    PALETTE[id as usize % PALETTE.len()]
+pub use layout::{FigureLayout, FigurePanel};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Classic,
+    Publication,
+    Monochrome,
 }
-fn gradient(fraction: f64) -> Color {
-    blend([231, 240, 251], PALETTE[0], fraction)
+
+impl Theme {
+    fn category(self, id: u32) -> Color {
+        const PUBLICATION: [Color; 12] = [
+            [51, 34, 136],
+            [204, 102, 119],
+            [17, 119, 51],
+            [136, 34, 85],
+            [153, 119, 0],
+            [68, 119, 170],
+            [51, 153, 153],
+            [0, 0, 0],
+            [230, 95, 0],
+            [134, 91, 172],
+            [145, 98, 58],
+            [118, 146, 19],
+        ];
+        const SHADES: [u8; 8] = [30, 133, 68, 183, 101, 210, 156, 0];
+        let i = id as usize % CLASSIC_PALETTE.len();
+        match self {
+            Self::Classic => CLASSIC_PALETTE[i],
+            Self::Publication => PUBLICATION[id as usize % PUBLICATION.len()],
+            Self::Monochrome => [SHADES[i]; 3],
+        }
+    }
+
+    fn gradient(self, fraction: f64) -> Color {
+        let light = match self {
+            Self::Classic => [231, 240, 251],
+            Self::Publication => [239, 237, 248],
+            Self::Monochrome => [238, 238, 238],
+        };
+        blend(light, self.category(0), fraction)
+    }
+
+    fn missing(self) -> Color {
+        if self == Self::Monochrome {
+            [192; 3]
+        } else {
+            MISSING
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default)]
@@ -58,6 +107,10 @@ pub struct PlotConfig {
     pub opacity: f64,
     pub svg: bool,
     pub png: bool,
+    pub pdf: bool,
+    pub theme: Theme,
+    pub show_legends: bool,
+    pub layout: Option<FigureLayout>,
     pub label_clusters: bool,
     /// Component numbers are zero-based.
     pub pca_components: [usize; 2],
@@ -81,6 +134,10 @@ impl Default for PlotConfig {
             opacity: 0.72,
             svg: true,
             png: false,
+            pdf: false,
+            theme: Theme::Classic,
+            show_legends: true,
+            layout: None,
             label_clusters: false,
             pca_components: [0, 1],
             features: Vec::new(),
@@ -101,7 +158,7 @@ impl PlotConfig {
             || !(1..=250_000).contains(&self.max_points)
             || !(0.5..=20.0).contains(&self.point_radius)
             || !(0.0..=1.0).contains(&self.opacity)
-            || (!self.svg && !self.png)
+            || (!self.svg && !self.png && !self.pdf)
             || self.top_genes > 100
             || self.features.len() > 100
             || self
@@ -126,12 +183,18 @@ struct Frame {
 
 impl Frame {
     fn new(c: &PlotConfig, right_margin: f64) -> Self {
+        let align = c.layout.as_ref().is_some_and(|layout| layout.align_axes);
         Self {
-            left: 65.0,
-            right: f64::from(c.width) - right_margin,
+            left: if align { 130.0 } else { 65.0 },
+            right: f64::from(c.width) - if align { 130.0 } else { right_margin },
             top: 56.0,
             bottom: f64::from(c.height) - 58.0,
         }
+    }
+
+    fn with_left(mut self, left: f64) -> Self {
+        self.left = self.left.max(left);
+        self
     }
 
     fn pos(self, x: f64, y: f64) -> (f64, f64) {
@@ -228,16 +291,24 @@ struct Scatter<'a> {
 struct Renderer<'a> {
     config: &'a PlotConfig,
     out: &'a Path,
+    figure: Option<layout::Figure<'a>>,
 }
 
 impl Renderer<'_> {
+    fn save(&self, stem: &str, canvas: Canvas) -> Result<()> {
+        if let Some(figure) = &self.figure {
+            figure.add(stem, &canvas);
+        }
+        canvas.save(self.out, stem)
+    }
+
     fn scatter(&self, stem: &str, info: Scatter<'_>) -> Result<()> {
         let c = self.config;
         let mut canvas = Canvas::new(c);
-        canvas.text(18.0, 23.0, info.title);
+        canvas.title(18.0, 23.0, info.title);
         let frame = Frame::new(
             c,
-            if matches!(info.colors, Colors::Solid) {
+            if !c.show_legends || matches!(info.colors, Colors::Solid) {
                 28.0
             } else {
                 130.0
@@ -259,12 +330,12 @@ impl Renderer<'_> {
                 continue;
             }
             let color = match info.colors {
-                Colors::Group(ids, _, _) => category(ids[i]),
+                Colors::Group(ids, _, _) => c.theme.category(ids[i]),
                 Colors::Value(values, _, _) if values[i].is_finite() => {
-                    gradient(range.unit(values[i]))
+                    c.theme.gradient(range.unit(values[i]))
                 }
-                Colors::Value(..) => MISSING,
-                Colors::Solid => PALETTE[0],
+                Colors::Value(..) => c.theme.missing(),
+                Colors::Solid => c.theme.category(0),
             };
             canvas.point(
                 frame.pos(x.unit(a), y.unit(b)),
@@ -292,7 +363,7 @@ impl Renderer<'_> {
                 &format!("{label} = {r:.3}"),
             );
         }
-        canvas.save(self.out, stem)
+        self.save(stem, canvas)
     }
 
     fn legend(
@@ -305,17 +376,24 @@ impl Renderer<'_> {
         match &info.colors {
             Colors::Group(ids, legend, centroids) => {
                 let max = ((frame.bottom - frame.top) / 16.0) as usize;
-                for (i, (id, label)) in legend.iter().take(max).enumerate() {
-                    let py = frame.top + i as f64 * 16.0;
-                    canvas.point((frame.right + 11.0, py + 1.0), 3.2, category(*id), 1.0);
-                    canvas.text(frame.right + 18.0, py + 5.0, &shorten(label, 15));
-                }
-                if legend.len() > max {
-                    canvas.text(
-                        frame.right + 7.0,
-                        frame.bottom + 12.0,
-                        &format!("+{} groups", legend.len() - max),
-                    );
+                if self.config.show_legends {
+                    for (i, (id, label)) in legend.iter().take(max).enumerate() {
+                        let py = frame.top + i as f64 * 16.0;
+                        canvas.point(
+                            (frame.right + 11.0, py + 1.0),
+                            3.2,
+                            self.config.theme.category(*id),
+                            1.0,
+                        );
+                        canvas.text(frame.right + 18.0, py + 5.0, &shorten(label, 15));
+                    }
+                    if legend.len() > max {
+                        canvas.text(
+                            frame.right + 7.0,
+                            frame.bottom + 12.0,
+                            &format!("+{} groups", legend.len() - max),
+                        );
+                    }
                 }
                 if *centroids {
                     let mut means = BTreeMap::<u32, (Moments, Moments)>::new();
@@ -326,18 +404,52 @@ impl Renderer<'_> {
                             b.push(py);
                         }
                     }
-                    for (id, label) in legend.iter().take(max) {
+                    let mut placed = Vec::<(f64, f64, f64)>::new();
+                    for (id, _) in legend.iter().take(max) {
                         if let Some(&(a, b)) = means.get(id) {
                             let (px, py) = frame.pos(
                                 x.unit(a.mean().unwrap_or_default()),
                                 y.unit(b.mean().unwrap_or_default()),
                             );
-                            canvas.text(px, py, &shorten(label, 12));
+                            let text = id.to_string();
+                            let width = text.len() as f64 * 8.0 + 6.0;
+                            if frame.right - frame.left < width {
+                                continue;
+                            }
+                            let left = (px - width / 2.0).clamp(frame.left, frame.right - width);
+                            let top = (py - 8.0).clamp(frame.top, frame.bottom - 16.0);
+                            // Move the caption away from compact groups that it could hide.
+                            let sx = a.population_variance().unwrap_or_default().sqrt()
+                                * (frame.right - frame.left)
+                                / (x.max - x.min);
+                            let sy = b.population_variance().unwrap_or_default().sqrt()
+                                * (frame.bottom - frame.top)
+                                / (y.max - y.min);
+                            let compact = sx < width / 2.0 && sy < 8.0;
+                            for offset in usize::from(compact)..=max {
+                                let step = offset.div_ceil(2) as f64 * 17.0;
+                                let y = top + if offset % 2 == 0 { step } else { -step };
+                                if y < frame.top
+                                    || y + 16.0 > frame.bottom
+                                    || placed.iter().any(|&(l, r, t)| {
+                                        left < r && left + width > l && (t - y).abs() < 16.0
+                                    })
+                                {
+                                    continue;
+                                }
+                                if offset > 0 {
+                                    canvas.line((px, py), (left + width / 2.0, y + 8.0), INK);
+                                }
+                                canvas.rect(left, y, width, 16.0, [255; 3]);
+                                canvas.text(left + 3.0, y + 12.0, &text);
+                                placed.push((left, left + width, y));
+                                break;
+                            }
                         }
                     }
                 }
             }
-            Colors::Value(_, label, _) => {
+            Colors::Value(_, label, _) if self.config.show_legends => {
                 canvas.text(frame.right + 10.0, frame.top - 8.0, &shorten(label, 18));
                 for i in 0..32 {
                     canvas.rect(
@@ -345,13 +457,13 @@ impl Renderer<'_> {
                         frame.top + f64::from(i) * 3.0,
                         10.0,
                         3.2,
-                        gradient(1.0 - f64::from(i) / 31.0),
+                        self.config.theme.gradient(1.0 - f64::from(i) / 31.0),
                     );
                 }
                 canvas.text(frame.right + 24.0, frame.top + 8.0, &number(range.max));
                 canvas.text(frame.right + 24.0, frame.top + 96.0, &number(range.min));
             }
-            Colors::Solid => {}
+            Colors::Solid | Colors::Value(..) => {}
         }
     }
 
@@ -569,8 +681,17 @@ pub fn render(
     let tsne = tsne
         .map(|(data, d)| coordinates(data, d, [0, 1], cells))
         .transpose()?;
+    let figure = config
+        .layout
+        .as_ref()
+        .map(|layout| layout::Figure::new(layout, config))
+        .transpose()?;
     std::fs::create_dir_all(out).map_err(|e| Error::io(out, e))?;
-    let render = Renderer { config, out };
+    let render = Renderer {
+        config,
+        out,
+        figure,
+    };
     let groups = groups(memberships, &config.cluster_order);
     let legend: Vec<_> = groups
         .iter()
@@ -766,6 +887,9 @@ pub fn render(
     genes.truncate(config.top_genes);
     if !genes.is_empty() && !groups.is_empty() {
         render.marker_plots(dataset, &groups, &genes)?;
+    }
+    if let Some(figure) = render.figure {
+        figure.save(out)?;
     }
     Ok(())
 }

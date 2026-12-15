@@ -185,3 +185,125 @@ fn rejects_misaligned_coordinates_and_unknown_features() {
     assert!(render(&temp.0, &data, &[], None, None, None, &config).is_err());
     assert!(!temp.0.exists());
 }
+
+fn pdf_content(path: &Path) -> (Vec<u8>, String) {
+    let pdf = std::fs::read(path).unwrap();
+    assert!(pdf.starts_with(b"%PDF-1.4\n"));
+    let marker = b"\nstream\n";
+    let start = pdf.windows(marker.len()).position(|x| x == marker).unwrap() + marker.len();
+    let metadata = std::str::from_utf8(&pdf[15..start]).unwrap();
+    let length = metadata
+        .split_once("/Length ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let mut content = String::new();
+    ZlibDecoder::new(&pdf[start..start + length])
+        .read_to_string(&mut content)
+        .unwrap();
+    assert_eq!(&pdf[start + length..][..11], b"\nendstream\n");
+    let trailer = std::str::from_utf8(&pdf[start + length..]).unwrap();
+    let (xref, offset) = trailer.split_once("startxref\n").unwrap();
+    let xref_offset: usize = offset.lines().next().unwrap().parse().unwrap();
+    assert_eq!(&pdf[xref_offset..][..9], b"xref\n0 8\n");
+    for (i, entry) in xref
+        .split("xref\n0 8\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .take(7)
+        .enumerate()
+    {
+        let offset = entry[..10].parse::<usize>().unwrap();
+        assert!(pdf[offset..].starts_with(format!("{} 0 obj\n", i + 1).as_bytes()));
+    }
+    (pdf, content)
+}
+
+#[test]
+fn renders_aligned_publication_grid_with_native_pdf_paths_and_text() {
+    let temp = TempDir::new();
+    let data = fixture();
+    let settings: PlotConfig = serde_json::from_value(serde_json::json!({
+        "width": 480,
+        "height": 300,
+        "pdf": true,
+        "png": true,
+        "theme": "monochrome",
+        "show_legends": false,
+        "layout": {
+            "columns": 2,
+            "gap": 12,
+            "title": "Quality & embedding",
+            "panels": [
+                {"plot": "umap_clusters", "label": "A (embedding)"},
+                {"plot": "qc_violin", "label": "B"},
+                {"plot": "qc_scatter", "label": "C"}
+            ]
+        }
+    }))
+    .unwrap();
+    let coordinates = [-1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, -1.0];
+    let umap = Some((coordinates.as_slice(), 2));
+    render(&temp.0, &data, &[0, 1, 1, 0], umap, None, None, &settings).unwrap();
+
+    let (pdf, stream) = pdf_content(&temp.0.join("publication.pdf"));
+    assert!(
+        pdf.windows(b"/MediaBox [0 0 996 714] /".len())
+            .any(|w| w == b"/MediaBox [0 0 996 714] /")
+    );
+    assert!(
+        !pdf.windows(b"/Subtype /Image".len())
+            .any(|w| w == b"/Subtype /Image")
+    );
+    assert!(stream.contains("(Quality & embedding) Tj"));
+    assert!(stream.contains(r"(A \(embedding\)) Tj"));
+    assert!(stream.contains("(UMAP 1) Tj"));
+    assert!(stream.contains("(Detected genes) Tj"));
+    assert!(stream.contains("1 0 0 1 12 348.00 cm 0 0 480 300 re W n"));
+    assert!(stream.contains("1 0 0 1 504 348.00 cm 0 0 480 300 re W n"));
+    assert!(stream.contains("1 0 0 1 12 12.00 cm 0 0 480 300 re W n"));
+    assert!(stream.contains("130.00 58.00 m 350.00 58.00 l S"));
+    assert!(stream.contains("q /Alpha gs\n0.11765 0.11765 0.11765 rg\n"));
+    assert!(stream.contains(" c\nh f\n"));
+    assert!(stream.contains("h f*\n"));
+    assert!(!stream.contains("(Cluster 1)"));
+
+    let svg = std::fs::read_to_string(temp.0.join("publication.svg")).unwrap();
+    assert!(svg.contains("Quality &amp; embedding"));
+    assert!(svg.contains("<svg x=\"12\" y=\"66\" width=\"480\" height=\"300\""));
+    assert!(svg.contains("<svg x=\"504\" y=\"66\" width=\"480\" height=\"300\""));
+    let png = std::fs::read(temp.0.join("publication.png")).unwrap();
+    assert_eq!(&png[16..20], &996u32.to_be_bytes());
+    assert_eq!(&png[20..24], &714u32.to_be_bytes());
+}
+
+#[test]
+fn accepts_pdf_only_and_rejects_unavailable_layout_panels() {
+    let temp = TempDir::new();
+    let data = fixture();
+    let mut settings: PlotConfig = serde_json::from_value(serde_json::json!({
+        "svg": false,
+        "pdf": true,
+        "layout": {
+            "columns": 1,
+            "panels": [{"plot": "umap_clusters"}]
+        }
+    }))
+    .unwrap();
+    let err = render(&temp.0, &data, &[], None, None, None, &settings).unwrap_err();
+    assert!(err.to_string().contains("umap_clusters"));
+    assert!(!temp.0.join("publication.pdf").exists());
+
+    settings.layout = None;
+    render(&temp.0, &data, &[], None, None, None, &settings).unwrap();
+    let (_, stream) = pdf_content(&temp.0.join("qc_scatter.pdf"));
+    assert!(stream.contains("(Quality control) Tj"));
+    assert!(!temp.0.join("qc_scatter.svg").exists());
+    assert!(!temp.0.join("qc_scatter.png").exists());
+}

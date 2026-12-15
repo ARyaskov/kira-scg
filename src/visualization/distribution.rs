@@ -1,7 +1,6 @@
 use super::{
-    Canvas, Colors, Correlation, Dataset, Error, Frame, INK, Limits, Moments, PALETTE, QcResult,
-    Renderer, Result, Scatter, blend, category, expression, feature, gradient, number, sample,
-    shorten,
+    Canvas, Colors, Correlation, Dataset, Error, Frame, INK, Limits, Moments, QcResult, Renderer,
+    Result, Scatter, Theme, blend, expression, feature, number, sample, shorten,
 };
 use crate::pca::PCAResult;
 
@@ -18,7 +17,7 @@ impl Renderer<'_> {
     ) -> Result<()> {
         let mut canvas = Canvas::new(self.config);
         let name = if ridge { "Ridge plot" } else { "Violin plot" };
-        canvas.text(18.0, 22.0, &format!("{name} for {label}"));
+        canvas.title(18.0, 22.0, &format!("{name} for {label}"));
         let frame = Frame::new(self.config, 24.0);
         let bounds = Limits::new(values.iter().copied());
         let all_group;
@@ -97,7 +96,10 @@ impl Renderer<'_> {
                     canvas.text(x - 3.0, y + 16.0, &id.to_string());
                 }
             }
-            canvas.polygon(&points, super::canvas::tint(category(*id)));
+            canvas.polygon(
+                &points,
+                super::canvas::tint(self.config.theme.category(*id)),
+            );
         }
         frame.axes(
             &mut canvas,
@@ -123,7 +125,7 @@ impl Renderer<'_> {
                 canvas.text(6.0, y + 3.0, &number(bounds.value(v)));
             }
         }
-        canvas.save(self.out, stem)
+        self.save(stem, canvas)
     }
 
     pub(super) fn hvg(&self, data: &QcResult) -> Result<()> {
@@ -262,12 +264,9 @@ impl Renderer<'_> {
         if picks.is_empty() {
             return Ok(());
         }
-        let frame = Frame {
-            left: 130.0,
-            ..Frame::new(self.config, 24.0)
-        };
+        let frame = Frame::new(self.config, 24.0).with_left(130.0);
         let mut canvas = Canvas::new(self.config);
-        canvas.text(18.0, 22.0, &format!("PC {} signed loadings", component + 1));
+        canvas.title(18.0, 22.0, &format!("PC {} signed loadings", component + 1));
         let max = picks
             .iter()
             .map(|&i| f64::from(loadings[i].abs()))
@@ -285,9 +284,9 @@ impl Renderer<'_> {
                 (x - zero).abs(),
                 9.0,
                 if loading > 0.0 {
-                    PALETTE[0]
+                    self.config.theme.category(0)
                 } else {
-                    PALETTE[1]
+                    self.config.theme.category(1)
                 },
             );
             canvas.text(9.0, y + 4.0, &shorten(&data.genes()[pca.genes[i]].name, 17));
@@ -299,7 +298,7 @@ impl Renderer<'_> {
             let (x, y) = frame.pos(unit, 0.0);
             canvas.text(x - 11.0, y + 18.0, &number(max * (2.0 * unit - 1.0)));
         }
-        canvas.save(self.out, "pca_loadings")?;
+        self.save("pca_loadings", canvas)?;
 
         let mut cells: Vec<_> = (0..data.n_cells()).collect();
         cells.sort_unstable_by(|&a, &b| {
@@ -360,12 +359,9 @@ impl Renderer<'_> {
             },
         )?;
 
-        let frame = Frame {
-            left: 128.0,
-            ..Frame::new(self.config, 30.0)
-        };
+        let frame = Frame::new(self.config, 30.0).with_left(128.0);
         let mut canvas = Canvas::new(self.config);
-        canvas.text(
+        canvas.title(
             18.0,
             22.0,
             "Marker dot plot   Area: detected fraction    Color: group mean",
@@ -414,12 +410,17 @@ impl Renderer<'_> {
                     canvas.point(
                         (x, y),
                         0.45 * step_x.min(step_y).min(25.0) * fraction.sqrt(),
-                        gradient(limit.unit(mean)),
+                        self.config.theme.gradient(limit.unit(mean)),
                         1.0,
                     );
                 }
                 if row == 0 && col % ((28.0 / step_x).ceil() as usize).max(1) == 0 {
-                    canvas.color_text(x - 4.0, frame.bottom + 18.0, &id.to_string(), category(*id));
+                    canvas.color_text(
+                        x - 4.0,
+                        frame.bottom + 18.0,
+                        &id.to_string(),
+                        self.config.theme.category(*id),
+                    );
                 }
             }
         }
@@ -432,25 +433,24 @@ impl Renderer<'_> {
                 number(limit.max)
             ),
         );
-        canvas.save(self.out, "marker_dotplot")
+        self.save("marker_dotplot", canvas)
     }
 
     fn heatmap(&self, stem: &str, view: Heatmap<'_>) -> Result<()> {
         let mut canvas = Canvas::new(self.config);
-        canvas.text(18.0, 22.0, view.title);
+        canvas.title(18.0, 22.0, view.title);
         canvas.text(
             18.0,
             38.0,
-            if view.scaled {
+            if view.scaled && self.config.theme == Theme::Classic {
                 "Gene expression Z-score   Orange: -2    White: 0    Blue: +2"
+            } else if view.scaled {
+                "Gene expression Z-score   -2 to +2"
             } else {
                 expression(view.data)
             },
         );
-        let frame = Frame {
-            left: 130.0,
-            ..Frame::new(self.config, 25.0)
-        };
+        let frame = Frame::new(self.config, 25.0).with_left(130.0);
         let width = (frame.right - frame.left) / view.cells.len().max(1) as f64;
         let height = (frame.bottom - frame.top) / view.genes.len().max(1) as f64;
         let range = if view.scaled {
@@ -495,15 +495,23 @@ impl Renderer<'_> {
                 };
                 let t = range.unit(value);
                 let color = if !value.is_finite() {
-                    super::MISSING
-                } else if view.scaled {
+                    self.config.theme.missing()
+                } else if view.scaled && self.config.theme != Theme::Monochrome {
                     if t < 0.5 {
-                        blend([255, 255, 255], PALETTE[1], 1.0 - 2.0 * t)
+                        blend(
+                            [255, 255, 255],
+                            self.config.theme.category(1),
+                            1.0 - 2.0 * t,
+                        )
                     } else {
-                        blend([255, 255, 255], PALETTE[0], 2.0 * t - 1.0)
+                        blend(
+                            [255, 255, 255],
+                            self.config.theme.category(0),
+                            2.0 * t - 1.0,
+                        )
                     }
                 } else {
-                    gradient(t)
+                    self.config.theme.gradient(t)
                 };
                 canvas.rect(frame.left + col as f64 * width, y, width, height, color);
             }
@@ -514,14 +522,14 @@ impl Renderer<'_> {
                 frame.bottom + 2.0,
                 width,
                 6.0,
-                category(id),
+                self.config.theme.category(id),
             );
             if (col == 0 || view.labels[col - 1] != id) && width >= 1.0 {
                 canvas.color_text(
                     frame.left + col as f64 * width,
                     frame.bottom + 22.0,
                     &id.to_string(),
-                    category(id),
+                    self.config.theme.category(id),
                 );
             }
         }
@@ -532,7 +540,7 @@ impl Renderer<'_> {
                 &format!("Color range {} to {}", number(range.min), number(range.max)),
             );
         }
-        canvas.save(self.out, stem)
+        self.save(stem, canvas)
     }
 }
 
