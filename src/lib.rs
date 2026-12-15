@@ -8,6 +8,7 @@ pub mod hvg;
 pub mod input;
 pub mod markers;
 pub mod metadata;
+pub mod neighbors;
 pub mod normalize;
 pub mod output;
 pub mod pca;
