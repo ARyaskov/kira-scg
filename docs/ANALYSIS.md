@@ -143,7 +143,7 @@ dropped. Individual public stage APIs allow earlier release.
   held-out confidence calibration and explicit abstention.
   Use `evidence.rename` for manual overrides. Unique labels passed to
   `annotation::score` give per-cell scores.
-- [Plots](PLOTS.md) render SVG and PNG without a display. Sampling applies
+- [Plots](PLOTS.md) render SVG, PNG and PDF without a display. Sampling applies
   to rendering only. [Standalone expression](EXPRESSION_CLI.md) and
   [geometry](GEOMETRY_CLI.md) guides cover all stage commands.
 

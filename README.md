@@ -25,6 +25,13 @@ with diagonal weights scored 0.89065, below its 0.90 target. The
 [earlier report](docs/ANALYSIS_VALIDATION.md) records baseline timings.
 See the [machine-readable status](docs/analysis-status.json) for scope.
 
+The [multi-cohort comparison](docs/COHORT_VALIDATION.md) tests the Seurat
+tutorial defaults (PBMC3k ARI 0.98012), two additional PBMC samples and
+cross-donor label transfer in pancreatic islets. It covers
+[hierarchical annotation](docs/ANNOTATION.md), [pooled contrasts](docs/MARKERS.md),
+[figure layouts](docs/PLOTS.md), [SCT residuals](docs/SCT.md) and
+[batch integration](docs/INTEGRATION.md).
+
 ## Existing workflows
 
 The CLI supports
@@ -43,7 +50,7 @@ The CLI supports
 ## Requirements
 - Rust toolchain with `rustc >= 1.100`
 - C compiler and CMake for the bundled HDF5 build with the default features. PCA uses pure-Rust faer.
-- Use `cargo build --release --no-default-features` for sequential MEX input, QC, and statistical commands. `threads` enables Rayon, and `hdf5-io` enables Cell Ranger HDF5 and AnnData H5AD input and H5AD export. The `plots` feature enables native SVG and PNG output. Each feature can be enabled separately.
+- Use `cargo build --release --no-default-features` for sequential MEX input, QC, and statistical commands. `threads` enables Rayon, and `hdf5-io` enables Cell Ranger HDF5 and AnnData H5AD input and H5AD export. The `plots` feature enables native SVG, PNG and PDF output. Each feature can be enabled separately.
 
 ## Input
 `--input` accepts a 10x MEX directory, a Cell Ranger `filtered_feature_bc_matrix.h5` file, or an AnnData `.h5ad` file. MEX discovery supports plain and gzipped files. A prefixed matrix uses annotations with the same prefix.
