@@ -1,8 +1,9 @@
 use std::{
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use serde_json::Value;
@@ -11,13 +12,17 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("kira-geometry-{}-{nanos}", std::process::id()));
-        fs::create_dir(&path).unwrap();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("kira-geometry-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("Failed to create {}: {error}", path.display()),
+            }
+        };
         fs::write(
             path.join("points.tsv"),
             "id\tPC1\tPC2\tPC3\nccc\t503\t0\t0\naaa\t100\t0\t1\nbbb\t250\t1\t0\nfff\t504\t10\t0\nddd\t101\t10\t1\neee\t251\t11\t0\n",
