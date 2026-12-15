@@ -135,6 +135,7 @@ fn main() -> Result<()> {
                         HvgModeCli::LegacyDispersion => HVGMode::LegacyDispersion,
                         HvgModeCli::ScanpySeurat => HVGMode::ScanpySeurat,
                         HvgModeCli::SeuratV3 => HVGMode::SeuratV3,
+                        HvgModeCli::SeuratVst => HVGMode::SeuratVst,
                         HvgModeCli::Kira => HVGMode::Kira,
                     },
                     top_n: hvg_top,

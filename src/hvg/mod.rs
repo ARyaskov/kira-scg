@@ -18,6 +18,7 @@ pub enum HVGMode {
     LegacyDispersion,
     ScanpySeurat,
     SeuratV3,
+    SeuratVst,
     Kira,
 }
 
@@ -27,6 +28,7 @@ impl HVGMode {
             Self::LegacyDispersion => "legacy-dispersion",
             Self::ScanpySeurat => "scanpy-seurat",
             Self::SeuratV3 => "seurat-v3",
+            Self::SeuratVst => "seurat-vst",
             Self::Kira => "kira",
         }
     }
@@ -83,8 +85,13 @@ pub fn run_dataset_hvg(
         return Err(Error::invalid("HVG requires at least one cell"));
     }
     let batches = batch::partition(dataset, batch_key)?;
-    if matches!(mode, HVGMode::SeuratV3) {
-        return seurat_v3::run(dataset, top_n, batches.as_deref());
+    if matches!(mode, HVGMode::SeuratV3 | HVGMode::SeuratVst) {
+        return seurat_v3::run(
+            dataset,
+            top_n,
+            batches.as_deref(),
+            matches!(mode, HVGMode::SeuratVst),
+        );
     }
     let ExpressionScale::Log1pNormalized { log_base, .. } = dataset.expression().scale else {
         return Err(Error::invalid("dispersion HVG requires log1p expression"));
@@ -125,7 +132,9 @@ fn run_dispersion(
         HVGMode::LegacyDispersion => scanpy::run(means, variances, top_n, bins, genes),
         HVGMode::Kira => kira::run(means, variances, top_n, genes),
         HVGMode::ScanpySeurat => unreachable!(),
-        HVGMode::SeuratV3 => Err(Error::invalid("Seurat v3 requires a raw-count dataset")),
+        HVGMode::SeuratV3 | HVGMode::SeuratVst => {
+            Err(Error::invalid("Seurat v3 requires a raw-count dataset"))
+        }
     }
 }
 

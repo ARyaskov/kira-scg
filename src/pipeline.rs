@@ -177,7 +177,9 @@ impl PipelinePlan {
             return Err(Error::invalid("scale_factor must be finite and > 0"));
         }
         if let Some(hvg) = &self.hvg {
-            if self.normalization.is_none() && !matches!(hvg.mode, HVGMode::SeuratV3) {
+            if self.normalization.is_none()
+                && !matches!(hvg.mode, HVGMode::SeuratV3 | HVGMode::SeuratVst)
+            {
                 return Err(Error::invalid("HVG requires normalization"));
             }
             if hvg.top_n == 0 || (!matches!(hvg.mode, HVGMode::Kira) && hvg.bins == 0) {
@@ -388,7 +390,7 @@ fn run_stages(
     let raw_hvg = plan
         .hvg
         .as_ref()
-        .filter(|h| matches!(h.mode, HVGMode::SeuratV3))
+        .filter(|h| matches!(h.mode, HVGMode::SeuratV3 | HVGMode::SeuratVst))
         .map(|h| select_hvg(&dataset, h))
         .transpose()?;
     let counts =

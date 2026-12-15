@@ -246,7 +246,7 @@ pub fn preprocess(data: Dataset, cfg: &Config) -> Result<(QcResult, FilterReport
         retain_counts: true,
         report_cell_qc: false,
         hvg: Some(HvgConfig {
-            mode: HVGMode::SeuratV3,
+            mode: HVGMode::SeuratVst,
             top_n: cfg.hvg_top,
             bins: 20,
         }),

@@ -214,3 +214,39 @@ fn gene_index_borrows_canonical_values_in_cell_order() {
     );
     assert!(index.positions(usize::MAX).is_none());
 }
+
+#[test]
+fn seurat_vst_retains_input_order_at_a_tied_cutoff() {
+    use kira_scg::hvg::{HVGMode, run_dataset_hvg};
+    use kira_scg::types::{Cell, CscInput, Dataset, Gene};
+    let dataset = Dataset::new_integer(
+        CscInput {
+            n_cells: 3,
+            n_genes: 2,
+            col_ptr: vec![0, 1, 2, 4],
+            row_idx: vec![0, 1, 0, 1],
+            values: vec![1, 1, 2, 2],
+        },
+        ["z", "a"]
+            .into_iter()
+            .map(|id| Gene {
+                id: id.into(),
+                name: id.into(),
+                kind: None,
+                is_mito: false,
+            })
+            .collect(),
+        ["x", "y", "z"]
+            .into_iter()
+            .map(|id| Cell { id: id.into() })
+            .collect(),
+    )
+    .unwrap();
+    for (mode, expected) in [
+        (HVGMode::SeuratVst, [true, false]),
+        (HVGMode::SeuratV3, [false, true]),
+    ] {
+        let result = run_dataset_hvg(&dataset, mode, 1, 0, None).unwrap();
+        assert_eq!(result.highly_variable, expected);
+    }
+}

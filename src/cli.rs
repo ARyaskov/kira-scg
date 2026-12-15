@@ -376,6 +376,8 @@ pub enum HvgModeCli {
     ScanpySeurat,
     #[value(name = "seurat-v3")]
     SeuratV3,
+    /// Count VST with interpolated quadratic LOESS and source-order ties.
+    SeuratVst,
     Kira,
 }
 

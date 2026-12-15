@@ -8,6 +8,7 @@ pub(super) fn run(
     dataset: &Dataset,
     top_n: usize,
     batches: Option<&[Vec<usize>]>,
+    interpolated: bool,
 ) -> Result<HVGResult> {
     if !dataset.expression().scale.is_raw() {
         return Err(Error::invalid("Seurat v3 HVG requires raw counts"));
@@ -36,9 +37,17 @@ pub(super) fn run(
             .filter(|&gene| normalized[gene] > 0.0)
             .collect::<Vec<_>>();
         let compare = |&a: &usize, &b: &usize| {
-            normalized[b]
-                .total_cmp(&normalized[a])
-                .then_with(|| tie_break(Some(dataset.genes()), a, b))
+            if interpolated {
+                // Rank on the exported score scale. Equal scores keep input
+                // feature order, independent of identifiers and ULP noise.
+                (normalized[b] as f32)
+                    .total_cmp(&(normalized[a] as f32))
+                    .then(a.cmp(&b))
+            } else {
+                normalized[b]
+                    .total_cmp(&normalized[a])
+                    .then_with(|| tie_break(Some(dataset.genes()), a, b))
+            }
         };
         if top_n < ranked.len() {
             ranked.select_nth_unstable_by(top_n, compare);
@@ -59,14 +68,19 @@ pub(super) fn run(
     };
     let batch_count = if let Some(batches) = batches {
         for cells in batches {
-            let (moments, normalized) =
-                scores_for(dataset, cells.iter().copied(), cells.len(), value)?;
+            let (moments, normalized) = scores_for(
+                dataset,
+                cells.iter().copied(),
+                cells.len(),
+                value,
+                interpolated,
+            )?;
             record_batch(moments, normalized);
         }
         batches.len()
     } else {
         let n_cells = dataset.n_cells();
-        let (moments, normalized) = scores_for(dataset, 0..n_cells, n_cells, value)?;
+        let (moments, normalized) = scores_for(dataset, 0..n_cells, n_cells, value, interpolated)?;
         record_batch(moments, normalized);
         1
     };
@@ -123,6 +137,7 @@ fn scores_for(
     cells: impl Iterator<Item = usize> + Clone,
     n_cells: usize,
     value: impl Fn(usize) -> f64 + Copy,
+    interpolated: bool,
 ) -> Result<(Vec<Moments>, Vec<f64>)> {
     if n_cells < 2 {
         return Err(Error::invalid(
@@ -142,12 +157,19 @@ fn scores_for(
         let mean = values.mean().unwrap_or_default();
         let variance = values.sample_variance().unwrap_or_default();
         if mean > 0.0 && variance > 0.0 {
-            points.push((gene, mean.log10(), variance.log10()));
+            // Raw integral counts with the same sum must share one LOESS
+            // predictor, even when Welford updates arrived in different orders.
+            let count_mean = if interpolated {
+                values.sum().round() / n_cells as f64
+            } else {
+                mean
+            };
+            points.push((gene, count_mean.log10(), variance.log10()));
         }
     }
 
     let neighbors = (points.len() as f64 * 0.3) as usize;
-    let expected = loess::fit(points, neighbors.max(4), 2, moments.len());
+    let expected = loess::fit_surface(points, neighbors.max(4), 2, moments.len(), interpolated);
     let root_cells = (n_cells as f64).sqrt();
     let scaled = expected
         .into_iter()
