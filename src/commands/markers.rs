@@ -25,11 +25,16 @@ fn run_in_pool(args: MarkersArgs) -> Result<()> {
     loaded.dataset = loaded.dataset.select_feature_type(&args.feature_type)?;
     let metadata_match = args.grouping.metadata_args.import(&mut loaded.dataset)?;
     let keys: Vec<_> = args.grouping.group_by.iter().map(String::as_str).collect();
-    let assignments = loaded
-        .dataset
-        .cell_metadata()
-        .group_by(&keys, args.min_group_size.unwrap_or(1))?;
-    let contrasts = resolve_contrasts(&assignments, &args)?;
+    let pooled = args.group.len() > 1 || args.reference.len() > 1;
+    let mut assignments = loaded.dataset.cell_metadata().group_by(
+        &keys,
+        if pooled {
+            1
+        } else {
+            args.min_group_size.unwrap_or(1)
+        },
+    )?;
+    let contrasts = resolve_contrasts(&mut assignments, &args)?;
     let inputs: Vec<_> = loaded
         .summary
         .files
@@ -116,6 +121,8 @@ fn run_in_pool(args: MarkersArgs) -> Result<()> {
             "tool_version": env!("CARGO_PKG_VERSION"),
             "input": loaded.summary,
             "group_by": keys,
+            "selected_groups": args.group,
+            "reference_groups": args.reference,
             "feature_type": args.feature_type,
             "external_metadata": args.grouping.metadata_args.metadata,
             "source_expression": source_expression,
@@ -136,7 +143,7 @@ pub(super) fn group_label(labels: &[String]) -> String {
     }
 }
 
-fn resolve_contrasts(groups: &GroupAssignments, args: &MarkersArgs) -> Result<Contrasts> {
+fn resolve_contrasts(groups: &mut GroupAssignments, args: &MarkersArgs) -> Result<Contrasts> {
     let lookup = |selector: &str| -> Result<usize> {
         let keys = if args.grouping.group_by.len() == 1 {
             vec![selector.to_owned()]
@@ -151,8 +158,25 @@ fn resolve_contrasts(groups: &GroupAssignments, args: &MarkersArgs) -> Result<Co
             .position(|group| group.labels == keys)
             .ok_or_else(|| Error::invalid(format!("unknown group {selector}")))
     };
-    let group = args.group.as_deref().map(lookup).transpose()?;
-    let reference = args.reference.as_deref().map(lookup).transpose()?;
+    if args.group.len() > 1 || args.reference.len() > 1 {
+        if matches!(args.contrast, Some(ContrastMode::OneVsRest)) && !args.reference.is_empty() {
+            return Err(Error::invalid("one-vs-rest cannot select reference groups"));
+        }
+        if matches!(args.contrast, Some(ContrastMode::Pairwise)) && args.reference.is_empty() {
+            return Err(Error::invalid("pairwise requires reference groups"));
+        }
+        let select =
+            |values: &[String]| values.iter().map(|s| lookup(s)).collect::<Result<Vec<_>>>();
+        let left = select(&args.group)?;
+        let right = select(&args.reference)?;
+        *groups = groups.pooled(&left, &right, args.min_group_size.unwrap_or(1))?;
+        return Ok(Contrasts::Pairwise {
+            group: 0,
+            reference: 1,
+        });
+    }
+    let group = args.group.first().map(|s| lookup(s)).transpose()?;
+    let reference = args.reference.first().map(|s| lookup(s)).transpose()?;
     match (args.contrast, group, reference) {
         (Some(ContrastMode::OneVsRest), _, Some(_)) => Err(Error::invalid(
             "one-vs-rest cannot select a reference group",

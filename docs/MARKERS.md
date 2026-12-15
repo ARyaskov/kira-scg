@@ -60,3 +60,23 @@ atomically.
 Cell-level marker discovery is exploratory. Condition-level inference
 requires independent biological replicates, typically modeled as samples after
 pseudobulk aggregation.
+
+## Pooled comparisons
+
+Repeat a selector to form a union on either side of the comparison.
+
+```bash
+kira-scg markers --input results/analysis.h5ad --group-by louvain \
+  --group 5 --reference 0 --reference 3 --fold-change seurat \
+  --adjust-method bonferroni --out pooled
+```
+
+With explicit references, cells outside the two pools are excluded. When
+only groups are supplied, their complement includes every other assigned
+cell. Missing keys remain excluded. The minimum size applies after pooling.
+Unknown, overlapping or repeated groups are errors. Each selector is a
+single literal label or, for multiple metadata columns, a JSON array such
+as `--group '["donor1","A"]' --group '["donor2","A"]'`. Labels containing
+commas are not split. Pooled output labels encode lists of tuples. The
+provenance records the original selectors. Each selected cell contributes
+once to the contrast, with the same statistical options as a single group.

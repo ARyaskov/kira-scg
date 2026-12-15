@@ -440,6 +440,75 @@ pub struct GroupAssignments {
 }
 
 impl GroupAssignments {
+    /// Pool disjoint group sets in the original cell order. Without a reference
+    /// the complement contains every assigned cell outside the selected set.
+    pub fn pooled(&self, selected: &[usize], reference: &[usize], minimum: usize) -> Result<Self> {
+        if selected.is_empty() || minimum == 0 {
+            return Err(Error::invalid(
+                "pooling requires a nonempty selection and positive minimum",
+            ));
+        }
+        let mut mapping = vec![MISSING_GROUP; self.groups.len()];
+        for (target, set) in [(0, selected), (1, reference)] {
+            for &source in set {
+                let slot = mapping
+                    .get_mut(source)
+                    .ok_or_else(|| Error::invalid("unknown group in pool"))?;
+                if *slot != MISSING_GROUP {
+                    return Err(Error::invalid(
+                        "pooled groups must be distinct and disjoint",
+                    ));
+                }
+                *slot = target;
+            }
+        }
+        if reference.is_empty() {
+            mapping
+                .iter_mut()
+                .filter(|x| **x == MISSING_GROUP)
+                .for_each(|x| *x = 1);
+        }
+        let mut sizes = [0; 2];
+        let assignments = self
+            .iter()
+            .map(|id| {
+                let code = id.map_or(MISSING_GROUP, |i| mapping[i]);
+                if code != MISSING_GROUP {
+                    sizes[code as usize] += 1;
+                }
+                code
+            })
+            .collect();
+        if sizes.iter().any(|&size| size < minimum) {
+            return Err(Error::invalid(
+                "pooled contrast has fewer cells than the requested minimum",
+            ));
+        }
+        let groups = sizes
+            .into_iter()
+            .enumerate()
+            .map(|(target, size)| {
+                let members: Vec<_> = self
+                    .groups
+                    .iter()
+                    .zip(&mapping)
+                    .filter_map(|(g, &code)| (code == target as u32).then_some(&g.labels))
+                    .collect();
+                let name =
+                    serde_json::to_string(&members).map_err(|e| Error::invalid(e.to_string()))?;
+                Ok(Group {
+                    labels: vec![name],
+                    size,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            keys: vec!["pool".into()],
+            assignments,
+            groups,
+        })
+    }
+
     pub fn groups(&self) -> &[Group] {
         &self.groups
     }

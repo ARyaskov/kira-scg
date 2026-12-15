@@ -900,3 +900,61 @@ fn analysis_config_replays_and_rejects_invalid_ranges() {
     assert_eq!(partial.neighbors.k, 7);
     assert!(partial.neighbors.include_self);
 }
+
+#[test]
+fn pooled_marker_cli_preserves_alignment_and_excludes_unselected_cells() {
+    let d = scratch();
+    let meta = d.join("groups.tsv");
+    fs::write(
+        &meta,
+        "barcode\tgroup\ncell-4\tD\ncell-3\tC\ncell-1\tA\ncell-2\tB\n",
+    )
+    .unwrap();
+    let run = |out: &str, args: &[&str]| {
+        cli()
+            .args([
+                "markers",
+                "--input",
+                "tests/fixtures/clean_10x",
+                "--group-by",
+                "group",
+                "--metadata",
+            ])
+            .arg(&meta)
+            .args(["--normalize", "--out"])
+            .arg(d.join(out))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = run(
+        "pair",
+        &["--group", "A", "--reference", "B", "--reference", "C"],
+    );
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(d.join("pair/summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["unassigned_cells"], 1);
+    assert_eq!(summary["groups"][1]["size"], 2);
+    let rest = run(
+        "rest",
+        &["--group", "A", "--group", "B", "--min-group-size", "2"],
+    );
+    assert!(
+        rest.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rest.stderr)
+    );
+    for bad in ["A", "B", "missing"] {
+        let r = run(
+            "bad",
+            &["--group", "A", "--reference", "B", "--reference", bad],
+        );
+        assert!(!r.status.success());
+        assert!(!d.join("bad").exists());
+    }
+}

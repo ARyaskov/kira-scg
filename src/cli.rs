@@ -191,10 +191,12 @@ pub struct MarkersArgs {
     pub index_memory_mb: usize,
     #[arg(long, value_enum)]
     pub contrast: Option<ContrastMode>,
+    /// Repeat for a union of groups. Use one JSON tuple per multi-column group.
     #[arg(long)]
-    pub group: Option<String>,
+    pub group: Vec<String>,
+    /// Repeat for a pooled reference. Other groups are excluded.
     #[arg(long, requires = "group")]
-    pub reference: Option<String>,
+    pub reference: Vec<String>,
     #[arg(long, value_enum, default_value = "two-sided")]
     pub alternative: Alternative,
     #[arg(long)]
