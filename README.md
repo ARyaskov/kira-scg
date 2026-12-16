@@ -37,6 +37,7 @@ cross-donor label transfer in pancreatic islets. It covers
 - [SCT](docs/SCT.md) fits regularized models, emits corrected UMI counts and prepares pooled counts at a shared depth with `sct --recorrect`.
 - [Layers](docs/LAYERS.md) stores multiple assays, splits layers by barcode metadata and joins sparse matrices by feature ID with `layers`.
 - [MapQuery](docs/MAPPING.md) integrates RNA batches using RPCA or CCA, transfers annotations and projects queries onto a fixed UMAP with `map-query`.
+- [Sketch](docs/SKETCH.md) builds an on-disk sparse index, samples cells by leverage and projects the full input with `sketch`.
 
 ## Existing workflows
 

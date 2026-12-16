@@ -81,7 +81,6 @@ pub(crate) fn transform(
 }
 
 /// Project one query cell given its sorted Euclidean reference neighbors.
-#[cfg(test)]
 pub(crate) fn project_neighbors(
     neighbors: &[(usize, f64)],
     coordinates: &[[f64; 2]],

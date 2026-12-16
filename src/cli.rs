@@ -24,6 +24,8 @@ pub enum Command {
     Layers(crate::layers::Args),
     /// Integrate and map query expression to an annotated reference.
     MapQuery(crate::mapping::Args),
+    /// Index sparse data on disk, sketch cells and project all cells.
+    Sketch(crate::sketch::Args),
     /// Correct shared coordinates and transfer reference labels between batches.
     Integrate(crate::integration::Args),
     /// Fit depth-offset negative binomial models and export Pearson residuals.

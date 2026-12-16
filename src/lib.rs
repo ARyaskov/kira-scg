@@ -26,6 +26,7 @@ pub mod qc;
 pub mod scale;
 pub mod sct;
 pub mod simd;
+pub mod sketch;
 pub mod stats;
 pub mod types;
 #[cfg(feature = "plots")]
