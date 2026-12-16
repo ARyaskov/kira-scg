@@ -13,6 +13,7 @@ pub mod hvg;
 pub mod input;
 pub mod integration;
 pub mod layers;
+pub mod mapping;
 pub mod markers;
 pub mod metadata;
 pub mod neighbors;

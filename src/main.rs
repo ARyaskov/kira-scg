@@ -38,6 +38,7 @@ fn main() -> Result<()> {
 
     match cli.command {
         Command::Layers(args) => kira_scg::layers::run(args)?,
+        Command::MapQuery(args) => kira_scg::mapping::run(args)?,
         Command::Integrate(args) => kira_scg::integration::run(args)?,
         Command::Sct(args) => kira_scg::sct::run(args)?,
         Command::Scale(args) => expression_command::run(*args, Stage::Scale)?,

@@ -22,6 +22,8 @@ pub struct Cli {
 pub enum Command {
     /// Build, split, join or export multi-assay experiments.
     Layers(crate::layers::Args),
+    /// Integrate and map query expression to an annotated reference.
+    MapQuery(crate::mapping::Args),
     /// Correct shared coordinates and transfer reference labels between batches.
     Integrate(crate::integration::Args),
     /// Fit depth-offset negative binomial models and export Pearson residuals.
