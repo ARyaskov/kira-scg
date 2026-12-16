@@ -273,3 +273,91 @@ fn negative_binomial_intercept_satisfies_offset_likelihood_score() {
         .sum();
     close(score, 0.0, 1e-8);
 }
+
+#[test]
+fn saved_models_recorrect_to_minimum_observed_median_and_align_by_feature_id() {
+    let a = Fixture::new(
+        "integer",
+        &[&[1, 9], &[2, 8]],
+        &[("probe", RNA), ("background", RNA)],
+    );
+    let b = Fixture::new(
+        "integer",
+        &[&[15, 5], &[13, 7]],
+        &[("background", RNA), ("probe", RNA)],
+    );
+    fs::write(b.0.join("input/barcodes.tsv"), "query1\nquery2\n").unwrap();
+    for fixture in [&a, &b] {
+        success(fixture.run(&[
+            "--min-cells",
+            "1",
+            "--hvg",
+            "1",
+            "--clip",
+            "0.01",
+            "--min-variance",
+            "100",
+        ]));
+    }
+    assert_eq!(
+        a.read("corrected/matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n2 2 4\n1 1 1\n2 1 9\n1 2 2\n2 2 8\n"
+    );
+    let manifest = a.0.join("manifest.json");
+    let pair = |fixture: &Fixture| {
+        serde_json::json!({
+            "input": fixture.0.join("input"),
+            "model": fixture.results().join("model.json")
+        })
+    };
+    let write_manifest = |value| fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+    write_manifest(serde_json::json!([pair(&a), pair(&b)]));
+    let recorrect = |out: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_kira-scg"))
+            .args(["sct", "--recorrect"])
+            .arg(&manifest)
+            .arg("--out")
+            .arg(out)
+            .output()
+            .unwrap()
+    };
+    let out = a.0.join("recorrected");
+    success(recorrect(&out));
+    let read = |relative: &str| fs::read_to_string(out.join(relative)).unwrap();
+    assert_eq!(
+        read("corrected/barcodes.tsv"),
+        "cell1\ncell2\nquery1\nquery2\n"
+    );
+    assert_eq!(
+        read("corrected/features.tsv"),
+        "probe\tprobe\tGene Expression\nbackground\tbackground\tGene Expression\n"
+    );
+    // Batch B has Poisson means (6, 14) at depth 20 and (3, 7) at depth 10.
+    // The deviations of one count are scaled by sqrt(1/2) before rounding.
+    assert_eq!(
+        read("corrected/matrix.mtx"),
+        "%%MatrixMarket matrix coordinate integer general\n2 4 8\n1 1 1\n2 1 9\n1 2 2\n2 2 8\n2 3 8\n1 3 2\n2 4 6\n1 4 4\n"
+    );
+    let log1p = read("corrected/log1p.mtx");
+    let normalized = log1p.lines().find_map(|s| s.strip_prefix("1 3 ")).unwrap();
+    close(normalized.parse().unwrap(), 2.0_f64.ln_1p(), 1e-12);
+    let summary: serde_json::Value = serde_json::from_str(&read("summary.json")).unwrap();
+    assert_eq!(summary["correction_depth"].as_f64(), Some(10.0));
+
+    let rejected = a.0.join("rejected");
+    write_manifest(serde_json::json!([pair(&a), pair(&a)]));
+    failure(recorrect(&rejected), "globally unique barcodes", &rejected);
+    write_manifest(serde_json::json!([pair(&a), pair(&b)]));
+    fs::write(
+        b.0.join("input/features.tsv"),
+        "background\tbackground\nother\tother\n",
+    )
+    .unwrap();
+    failure(recorrect(&rejected), "features do not match", &rejected);
+
+    let model_path = a.results().join("model.json");
+    let mut model: serde_json::Value = serde_json::from_str(&a.read("model.json")).unwrap();
+    model["schema_version"] = serde_json::json!(2);
+    fs::write(model_path, serde_json::to_vec(&model).unwrap()).unwrap();
+    failure(recorrect(&rejected), "unsupported SCT model", &rejected);
+}

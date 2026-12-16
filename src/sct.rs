@@ -1,5 +1,8 @@
 //! Depth-offset negative binomial transformation for single-cell UMI counts.
 
+mod correction;
+mod trend;
+
 use std::{
     fs::{self, File},
     ops::Range,
@@ -20,14 +23,24 @@ use crate::{Error, Result};
 #[derive(Debug, clap::Args)]
 pub struct Args {
     /// 10x Matrix Market directory containing raw UMI counts.
-    #[arg(long)]
-    pub input: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "recorrect",
+        conflicts_with = "recorrect"
+    )]
+    pub input: Option<PathBuf>,
+    /// JSON array of raw input and saved SCT model pairs for common-depth correction.
+    #[arg(long, conflicts_with_all = ["pca_components", "clip", "min_variance"])]
+    pub recorrect: Option<PathBuf>,
     /// New directory for transformation results.
     #[arg(long)]
     pub out: PathBuf,
     /// Accept integer literals in a real Matrix Market file.
     #[arg(long)]
     pub coerce_integral_counts: bool,
+    /// Smooth dispersion and intercept over log geometric abundance.
+    #[arg(long, conflicts_with = "recorrect")]
+    pub kernel_trend: bool,
     /// Maximum number of genes selected by residual variance.
     #[arg(long, default_value_t = 3000)]
     pub hvg: usize,
@@ -52,6 +65,8 @@ pub struct Args {
 struct GeneModel {
     counts: Vec<(usize, u64)>,
     mean: f64,
+    log_abundance: f64,
+    raw_rate: f64,
     fit_dispersion: bool,
     raw_overdispersion: f64,
     overdispersion: f64,
@@ -261,37 +276,24 @@ fn regularize(models: &mut [GeneModel]) {
 }
 
 fn fit(data: &Dataset, args: &Args) -> Result<Transform> {
-    let counts = data.integer_counts().ok_or_else(|| {
-        Error::invalid("SCT requires raw integer UMI counts. Use --coerce-integral-counts for integer literals in a real MEX file")
-    })?;
+    let counts = correction::integer_counts(data)?;
     let n = data.n_cells();
     if n < 2 {
         return Err(Error::invalid("SCT requires at least two cells"));
     }
-    let mut depths = Vec::with_capacity(n);
+    let depths = correction::depths(data, counts)?;
     let mut moments = vec![Moments::default(); data.n_genes()];
     let mut totals = vec![0.0; data.n_genes()];
 
-    for (cell, axis) in data.cells().iter().enumerate() {
-        let mut depth = 0u64;
+    for cell in 0..n {
         for (gene, position) in cell_entries(data.matrix(), cell) {
             let count = counts[position];
             if data.genes()[gene].is_rna() && count > 0 {
-                depth = depth
-                    .checked_add(count)
-                    .ok_or_else(|| Error::invalid("SCT RNA library size overflows u64"))?;
                 let value = count as f64;
                 totals[gene] += value;
                 moments[gene].push(value);
             }
         }
-        if depth == 0 {
-            return Err(Error::invalid(format!(
-                "SCT cell {} has zero RNA library size",
-                axis.id
-            )));
-        }
-        depths.push(depth as f64);
     }
     let total_depth: f64 = depths.iter().sum();
 
@@ -339,6 +341,16 @@ fn fit(data: &Dataset, args: &Args) -> Result<Transform> {
     });
     let clip = args.clip.unwrap_or_else(|| (n as f64 / 30.0).sqrt());
     let estimate = |model: &mut GeneModel| {
+        if args.kernel_trend && model.fit_dispersion {
+            // Shift by one before the geometric mean to include implicit zeros.
+            let log_mean = model
+                .counts
+                .iter()
+                .map(|&(_, count)| (count as f64).ln_1p())
+                .sum::<f64>()
+                / n as f64;
+            model.log_abundance = log_mean.exp_m1().ln();
+        }
         if !model.fit_dispersion {
             return;
         }
@@ -351,6 +363,7 @@ fn fit(data: &Dataset, args: &Args) -> Result<Transform> {
             rate = model.fit_rate(&depths, rate);
         }
         model.raw_overdispersion = model.overdispersion;
+        model.raw_rate = rate;
     };
     #[cfg(feature = "threads")]
     {
@@ -359,13 +372,19 @@ fn fit(data: &Dataset, args: &Args) -> Result<Transform> {
     }
     #[cfg(not(feature = "threads"))]
     models.iter_mut().for_each(estimate);
-    regularize(&mut models);
+    if args.kernel_trend {
+        trend::regularize(&mut models);
+    } else {
+        regularize(&mut models);
+    }
     let ranking_clip = (n as f64).sqrt();
     let fit_gene = |model: &mut GeneModel| {
         if model.counts.is_empty() {
             return;
         }
-        model.rate = model.fit_rate(&depths, model.rate);
+        if !args.kernel_trend {
+            model.rate = model.fit_rate(&depths, model.rate);
+        }
         let mut stats = Moments::default();
         let mut ranking = Moments::default();
         for r in model.residuals(&depths, clip.max(ranking_clip), min_variance) {
@@ -562,6 +581,7 @@ fn write_result(
     if let Some(components) = args.pca_components {
         write_pca(root, data, result, components, budget)?;
     }
+    let correction_depth = correction::write_fit(root, data, result)?;
     write_json(
         &root.join("summary.json"),
         &json!({
@@ -570,10 +590,12 @@ fn write_result(
             "modeled_genes": result.models.iter().filter(|m| !m.counts.is_empty()).count(),
             "selected_genes": result.selected.len(),
             "minimum_detected_cells": args.min_cells,
+            "regularization": if args.kernel_trend { "geometric_abundance_kernel" } else { "median_bins" },
             "clip": result.clip,
             "ranking_clip": (result.depths.len() as f64).sqrt(),
             "min_variance": result.min_variance,
             "count_provenance": data.expression(),
+            "correction_depth": correction_depth,
         }),
     )
 }
@@ -662,17 +684,22 @@ pub fn run(args: Args) -> Result<()> {
             )));
         }
     }
-    if !args.input.is_dir() {
-        return Err(Error::invalid(
-            "SCT requires a 10x Matrix Market input directory",
-        ));
-    }
     if args.out.symlink_metadata().is_ok() {
         return Err(Error::invalid("SCT output must be a new directory"));
     }
     let budget = bytes(args.memory_mib, 1024, 1024)?;
+    if let Some(parent) = args.out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    if let Some(manifest) = &args.recorrect {
+        return correction::run(manifest, &args, budget);
+    }
+    let input = args
+        .input
+        .as_deref()
+        .ok_or_else(|| Error::invalid("SCT requires --input or --recorrect"))?;
     let data = load_with_options(
-        &args.input,
+        input,
         InputOptions {
             coerce_integral_counts: args.coerce_integral_counts,
             ..Default::default()
@@ -699,9 +726,6 @@ pub fn run(args: Args) -> Result<()> {
         remaining(budget, &[bytes(data.nnz(), 1, size_of::<u64>())?])?;
     }
     let result = fit(&data, &args)?;
-    if let Some(parent) = args.out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-    }
     write_atomic(&args.out, |root| {
         write_result(root, &data, &result, &args, budget)
     })

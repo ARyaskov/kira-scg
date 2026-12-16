@@ -104,7 +104,8 @@ the same score equation, iteration count and clipping rules on both inputs.
 The overlap on the second cohort is an independent check of the same
 estimator. High correlation measures pattern agreement on the intersection.
 It does not imply the same variance, gene ranking, corrected UMI counts or
-downstream clusters. Rust does not emit corrected counts. Both R fits
+downstream clusters. The binary used for this comparison predated
+[corrected counts and model reuse](SCT.md). Both R fits
 emitted warnings. PBMC3k had 216 iteration-limit, four alternation-limit
 and 36 NaN warnings. PBMC68k had 58, two and 16 respectively. These
 are warning counts, not numbers of affected genes. All exported residuals

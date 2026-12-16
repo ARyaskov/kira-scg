@@ -32,6 +32,10 @@ cross-donor label transfer in pancreatic islets. It covers
 [figure layouts](docs/PLOTS.md), [SCT residuals](docs/SCT.md) and
 [batch integration](docs/INTEGRATION.md).
 
+## Assays, models and large matrices
+
+- [SCT](docs/SCT.md) fits regularized models, emits corrected UMI counts and prepares pooled counts at a shared depth with `sct --recorrect`.
+
 ## Existing workflows
 
 The CLI supports
