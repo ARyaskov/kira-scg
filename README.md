@@ -35,6 +35,7 @@ cross-donor label transfer in pancreatic islets. It covers
 ## Assays, models and large matrices
 
 - [SCT](docs/SCT.md) fits regularized models, emits corrected UMI counts and prepares pooled counts at a shared depth with `sct --recorrect`.
+- [Layers](docs/LAYERS.md) stores multiple assays, splits layers by barcode metadata and joins sparse matrices by feature ID with `layers`.
 
 ## Existing workflows
 

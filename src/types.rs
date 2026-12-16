@@ -144,7 +144,9 @@ impl Dataset {
         if genes.len() != matrix.n_genes() || cells.len() != matrix.n_cells() {
             return Err(Error::invalid("CSC dimensions and metadata lengths differ"));
         }
-        if matrix.values().iter().any(|&value| value < 0.0) {
+        if scale != ExpressionScale::OtherTransformed
+            && matrix.values().iter().any(|&value| value < 0.0)
+        {
             return Err(Error::invalid("CSC expression must be non-negative"));
         }
         Ok(Self::from_filtered(DatasetParts {

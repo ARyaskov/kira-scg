@@ -112,6 +112,34 @@ pub fn load(path: &Path) -> Result<DatasetAndSummary> {
 }
 
 pub fn load_with_options(path: &Path, options: InputOptions<'_>) -> Result<DatasetAndSummary> {
+    if path.is_file() && path.extension().is_some_and(|ext| ext == "scg") {
+        if options.gene_id_column.is_some()
+            || options.gene_symbol_column.is_some()
+            || options.expression_scale.is_some()
+            || options.coerce_integral_counts
+        {
+            return Err(Error::invalid(
+                "experiment axes and expression provenance are fixed on import",
+            ));
+        }
+        let name = options.layer.unwrap_or("RNA/counts");
+        let (assay, layer) = name
+            .split_once('/')
+            .ok_or_else(|| Error::invalid("expected --layer ASSAY/LAYER"))?;
+        let mut dataset = crate::layers::Experiment::open(path)?.dataset(assay, layer)?;
+        dataset.set_source_matrix(name);
+        return Ok(summarize(
+            path,
+            "scg",
+            SummaryFiles {
+                matrix: path.to_owned(),
+                features: None,
+                barcodes: None,
+            },
+            None,
+            dataset,
+        ));
+    }
     let h5ad = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -504,8 +532,8 @@ fn summarize(
         matrix_market,
         duplicates_handling: "sum",
         col_sorted: true,
-        expression: (input_format == "h5ad").then(|| dataset.expression().clone()),
-        exact_integer_expression: (input_format == "h5ad")
+        expression: matches!(input_format, "h5ad" | "scg").then(|| dataset.expression().clone()),
+        exact_integer_expression: matches!(input_format, "h5ad" | "scg")
             .then(|| dataset.integer_expression().is_some()),
     };
     DatasetAndSummary { dataset, summary }
