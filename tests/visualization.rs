@@ -1,8 +1,9 @@
 #![cfg(feature = "plots")]
 
-use std::io::Read;
+use std::fs;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flate2::read::ZlibDecoder;
 use kira_scg::{
@@ -19,18 +20,27 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        Self(std::env::temp_dir().join(format!("kira-plot-{}-{nonce}", std::process::id())))
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("kira-plot-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("Failed to create {}: {error}", path.display()),
+            }
+        }
+    }
+
+    fn output(&self) -> PathBuf {
+        self.0.join("output")
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
         if self.0.exists() {
-            std::fs::remove_dir_all(&self.0).unwrap();
+            fs::remove_dir_all(&self.0).unwrap();
         }
     }
 }
@@ -72,6 +82,7 @@ fn fixture() -> QcResult {
 #[test]
 fn renders_deterministic_scatter_png_and_native_summary_figures() {
     let temp = TempDir::new();
+    let out = temp.output();
     let data = fixture();
     let settings = PlotConfig {
         width: 420,
@@ -86,7 +97,7 @@ fn renders_deterministic_scatter_png_and_native_summary_figures() {
     };
     let coordinates = [-1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, -1.0];
     let input = Some((coordinates.as_slice(), 2));
-    render(&temp.0, &data, &[0, 1, 1, 0], input, input, None, &settings).unwrap();
+    render(&out, &data, &[0, 1, 1, 0], input, input, None, &settings).unwrap();
     for stem in [
         "qc_violin",
         "qc_scatter",
@@ -103,14 +114,14 @@ fn renders_deterministic_scatter_png_and_native_summary_figures() {
         "marker_heatmap",
         "marker_dotplot",
     ] {
-        assert!(temp.0.join(format!("{stem}.svg")).is_file(), "{stem} SVG");
-        assert!(temp.0.join(format!("{stem}.png")).is_file(), "{stem} PNG");
+        assert!(out.join(format!("{stem}.svg")).is_file(), "{stem} SVG");
+        assert!(out.join(format!("{stem}.png")).is_file(), "{stem} PNG");
     }
-    let svg = std::fs::read_to_string(temp.0.join("umap_clusters.svg")).unwrap();
+    let svg = std::fs::read_to_string(out.join("umap_clusters.svg")).unwrap();
     assert!(svg.contains("Plot samples 3 of 4 points"));
     assert!(svg.contains("Cluster 1"));
     assert!(svg.contains("UMAP 1"));
-    let png = std::fs::read(temp.0.join("umap_clusters.png")).unwrap();
+    let png = std::fs::read(out.join("umap_clusters.png")).unwrap();
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     assert_eq!(&png[16..20], &settings.width.to_be_bytes());
     assert_eq!(&png[20..24], &settings.height.to_be_bytes());
@@ -129,7 +140,7 @@ fn renders_deterministic_scatter_png_and_native_summary_figures() {
             .any(|row| row[1..].iter().any(|&pixel| pixel < 255))
     );
 
-    let duplicate = temp.0.join("duplicate");
+    let duplicate = out.join("duplicate");
     render(
         &duplicate,
         &data,
@@ -153,10 +164,11 @@ fn renders_deterministic_scatter_png_and_native_summary_figures() {
 #[test]
 fn rejects_misaligned_coordinates_and_unknown_features() {
     let temp = TempDir::new();
+    let out = temp.output();
     let data = fixture();
     assert!(
         render(
-            &temp.0,
+            &out,
             &data,
             &[0, 1],
             None,
@@ -168,7 +180,7 @@ fn rejects_misaligned_coordinates_and_unknown_features() {
     );
     assert!(
         render(
-            &temp.0,
+            &out,
             &data,
             &[],
             Some((&[1., 2.], 2)),
@@ -182,8 +194,8 @@ fn rejects_misaligned_coordinates_and_unknown_features() {
         features: vec!["unknown".into()],
         ..Default::default()
     };
-    assert!(render(&temp.0, &data, &[], None, None, None, &config).is_err());
-    assert!(!temp.0.exists());
+    assert!(render(&out, &data, &[], None, None, None, &config).is_err());
+    assert!(!out.exists());
 }
 
 fn pdf_content(path: &Path) -> (Vec<u8>, String) {
@@ -228,6 +240,7 @@ fn pdf_content(path: &Path) -> (Vec<u8>, String) {
 #[test]
 fn renders_aligned_publication_grid_with_native_pdf_paths_and_text() {
     let temp = TempDir::new();
+    let out = temp.output();
     let data = fixture();
     let settings: PlotConfig = serde_json::from_value(serde_json::json!({
         "width": 480,
@@ -250,9 +263,9 @@ fn renders_aligned_publication_grid_with_native_pdf_paths_and_text() {
     .unwrap();
     let coordinates = [-1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, -1.0];
     let umap = Some((coordinates.as_slice(), 2));
-    render(&temp.0, &data, &[0, 1, 1, 0], umap, None, None, &settings).unwrap();
+    render(&out, &data, &[0, 1, 1, 0], umap, None, None, &settings).unwrap();
 
-    let (pdf, stream) = pdf_content(&temp.0.join("publication.pdf"));
+    let (pdf, stream) = pdf_content(&out.join("publication.pdf"));
     assert!(
         pdf.windows(b"/MediaBox [0 0 996 714] /".len())
             .any(|w| w == b"/MediaBox [0 0 996 714] /")
@@ -274,11 +287,11 @@ fn renders_aligned_publication_grid_with_native_pdf_paths_and_text() {
     assert!(stream.contains("h f*\n"));
     assert!(!stream.contains("(Cluster 1)"));
 
-    let svg = std::fs::read_to_string(temp.0.join("publication.svg")).unwrap();
+    let svg = std::fs::read_to_string(out.join("publication.svg")).unwrap();
     assert!(svg.contains("Quality &amp; embedding"));
     assert!(svg.contains("<svg x=\"12\" y=\"66\" width=\"480\" height=\"300\""));
     assert!(svg.contains("<svg x=\"504\" y=\"66\" width=\"480\" height=\"300\""));
-    let png = std::fs::read(temp.0.join("publication.png")).unwrap();
+    let png = std::fs::read(out.join("publication.png")).unwrap();
     assert_eq!(&png[16..20], &996u32.to_be_bytes());
     assert_eq!(&png[20..24], &714u32.to_be_bytes());
 }
@@ -286,6 +299,7 @@ fn renders_aligned_publication_grid_with_native_pdf_paths_and_text() {
 #[test]
 fn accepts_pdf_only_and_rejects_unavailable_layout_panels() {
     let temp = TempDir::new();
+    let out = temp.output();
     let data = fixture();
     let mut settings: PlotConfig = serde_json::from_value(serde_json::json!({
         "svg": false,
@@ -296,14 +310,14 @@ fn accepts_pdf_only_and_rejects_unavailable_layout_panels() {
         }
     }))
     .unwrap();
-    let err = render(&temp.0, &data, &[], None, None, None, &settings).unwrap_err();
+    let err = render(&out, &data, &[], None, None, None, &settings).unwrap_err();
     assert!(err.to_string().contains("umap_clusters"));
-    assert!(!temp.0.join("publication.pdf").exists());
+    assert!(!out.join("publication.pdf").exists());
 
     settings.layout = None;
-    render(&temp.0, &data, &[], None, None, None, &settings).unwrap();
-    let (_, stream) = pdf_content(&temp.0.join("qc_scatter.pdf"));
+    render(&out, &data, &[], None, None, None, &settings).unwrap();
+    let (_, stream) = pdf_content(&out.join("qc_scatter.pdf"));
     assert!(stream.contains("(Quality control) Tj"));
-    assert!(!temp.0.join("qc_scatter.svg").exists());
-    assert!(!temp.0.join("qc_scatter.png").exists());
+    assert!(!out.join("qc_scatter.svg").exists());
+    assert!(!out.join("qc_scatter.png").exists());
 }
