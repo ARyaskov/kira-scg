@@ -1,5 +1,5 @@
 use faer::{Mat, Side};
-use rand::{Rng, rngs::StdRng};
+use rand::{RngExt, rngs::StdRng};
 
 use crate::{Error, Result, graph::WeightedGraph};
 
@@ -70,7 +70,7 @@ pub(super) fn initialize(
                 output[node * dimensions] += 12.0 * (id / grid * grid) as f64;
             }
             for dim in 0..dimensions {
-                output[node * dimensions + dim] += rng.gen_range(-0.0001..0.0001);
+                output[node * dimensions + dim] += rng.random_range(-0.0001..0.0001);
             }
         }
     }
@@ -125,7 +125,7 @@ fn embed_component(
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(capacity);
     let mut diagonal = Vec::with_capacity(capacity);
     let mut off_diagonal = Vec::with_capacity(capacity);
-    let mut vector: Vec<_> = (0..n).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let mut vector: Vec<_> = (0..n).map(|_| rng.random_range(-1.0..1.0)).collect();
     subtract_projection(&mut vector, &trivial);
     normalize(&mut vector);
     for _ in 0..capacity {
@@ -144,7 +144,7 @@ fn embed_component(
                 break;
             }
             for value in &mut applied {
-                *value = rng.gen_range(-1.0..1.0);
+                *value = rng.random_range(-1.0..1.0);
             }
             subtract_projection(&mut applied, &trivial);
             for direction in &basis {

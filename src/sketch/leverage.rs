@@ -1,7 +1,7 @@
 use std::{cmp::Ordering, collections::BinaryHeap};
 
 use faer::{Mat, Side};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rand_distr::StandardNormal;
 
 use super::{Sampling, disk::DiskMatrix};
@@ -192,7 +192,7 @@ pub(super) fn sample(
         record(i, barcode, score)?;
         if total != 0 {
             // Exponential race sampling produces a draw without replacement.
-            let priority = -rng.gen_range(f64::MIN_POSITIVE..1.0).ln() / score.max(f64::EPSILON);
+            let priority = -rng.random_range(f64::MIN_POSITIVE..1.0).ln() / score.max(f64::EPSILON);
             let candidate = Candidate { row: i, priority };
             if heap.len() < size {
                 heap.push(candidate);

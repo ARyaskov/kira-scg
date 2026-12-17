@@ -5,7 +5,7 @@ use kira_scg::{
     neighbors::{NeighborConfig, NeighborIndex, NeighborMethod},
     pipeline::with_threads,
 };
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rand_distr::{Distribution, StandardNormal};
 use serde_json::json;
 
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let centers = 12;
     let mut rng = rand::rngs::StdRng::seed_from_u64(37);
     let centroids: Vec<f32> = (0..centers * dims)
-        .map(|_| rng.gen_range(-3.0..3.0))
+        .map(|_| rng.random_range(-3.0..3.0))
         .collect();
     let values: Vec<f32> = (0..cells
         .checked_mul(dims)

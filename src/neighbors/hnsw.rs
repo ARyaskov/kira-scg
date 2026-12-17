@@ -1,7 +1,7 @@
 //! A sequential, seeded hierarchical navigable small-world graph.
 use std::{cmp::Reverse, collections::BinaryHeap};
 
-use rand::{Rng, SeedableRng};
+use rand_hnsw_v1::{Rng, SeedableRng};
 
 use super::{Candidate, NeighborConfig, Points, add_bytes, bounded_push, bytes, elements};
 use crate::{Error, Result};
@@ -18,7 +18,7 @@ pub(super) fn reserve_bytes(n: usize, cfg: &NeighborConfig) -> Result<usize> {
     {
         return Err(Error::invalid("invalid HNSW degree or effort"));
     }
-    let mut rng = rand::rngs::StdRng::seed_from_u64(cfg.seed);
+    let mut rng = rand_hnsw_v1::rngs::StdRng::seed_from_u64(cfg.seed);
     let mut upper = 0usize;
     for _ in 0..n {
         upper = add_bytes(upper, level(&mut rng, cfg.construction_degree))?;
@@ -53,6 +53,17 @@ pub(super) fn level(rng: &mut impl Rng, degree: usize) -> usize {
     (0..MAX_LEVEL)
         .take_while(|_| rng.gen_range(0..degree) == 0)
         .count()
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn v1_level_sequence_matches_rand_0_8_5() {
+    let mut rng = rand_hnsw_v1::rngs::StdRng::seed_from_u64(71);
+    let levels: [usize; 24] = std::array::from_fn(|_| level(&mut rng, 7));
+    assert_eq!(
+        levels,
+        [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2],
+    );
 }
 
 struct SearchWorkspace {
@@ -175,7 +186,7 @@ impl Index {
     }
 
     pub(super) fn build(points: &Points, n: usize, cfg: &NeighborConfig) -> Self {
-        let mut rng = rand::rngs::StdRng::seed_from_u64(cfg.seed);
+        let mut rng = rand_hnsw_v1::rngs::StdRng::seed_from_u64(cfg.seed);
         let degree = cfg.construction_degree;
         let query_ef = cfg.search_effort.max(cfg.k.saturating_add(1)).min(n);
         let build_ef = cfg.construction_effort.min(n);

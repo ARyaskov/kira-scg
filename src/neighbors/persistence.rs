@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-use rand::SeedableRng;
+use rand_hnsw_v1::SeedableRng;
 
 use super::{Metric, NeighborConfig, Points, hnsw};
 use crate::{Error, Result, output::write_atomic};
@@ -108,7 +108,7 @@ pub(super) fn read(
     };
     let mut graph = Vec::with_capacity(n);
     let degree = cfg.construction_degree;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(cfg.seed);
+    let mut rng = rand_hnsw_v1::rngs::StdRng::seed_from_u64(cfg.seed);
     let mut entry = 0;
     let mut top = 0;
     let mut checked = Vec::new();

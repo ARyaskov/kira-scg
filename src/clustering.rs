@@ -2,7 +2,7 @@
 pub(crate) mod consensus;
 use std::collections::BTreeMap;
 
-use rand::{Rng, SeedableRng, seq::SliceRandom};
+use rand::{RngExt, SeedableRng, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::graph::WeightedGraph;
@@ -478,7 +478,7 @@ fn hierarchy(
     mut partition: Vec<usize>,
     gamma: f64,
     cfg: &ClusteringConfig,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
     mut schedule: Option<&mut SerialSchedule>,
 ) -> HierarchyResult {
     let n = partition.len();
@@ -569,7 +569,7 @@ fn local_move(
     labels: &mut [usize],
     gamma: f64,
     cfg: &ClusteringConfig,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
     schedule: Option<&mut SerialSchedule>,
 ) -> (usize, bool) {
     let n = labels.len();
@@ -699,7 +699,7 @@ fn refine(
     parent: &[usize],
     gamma: f64,
     cfg: &ClusteringConfig,
-    rng: &mut impl Rng,
+    rng: &mut impl RngExt,
 ) -> Vec<usize> {
     let n = parent.len();
     let parent_volume = volumes(parent, attr);
@@ -753,7 +753,7 @@ fn refine(
         let target = if cfg.refinement_randomness > 0.0 {
             let weight = |gain: f64| ((gain - max_gain) / cfg.refinement_randomness).exp();
             let total: f64 = candidates.iter().map(|&(_, gain)| weight(gain)).sum();
-            let mut sample = rng.gen_range(0.0..total);
+            let mut sample = rng.random_range(0.0..total);
             candidates
                 .iter()
                 .find_map(|&(group, gain)| {

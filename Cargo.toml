@@ -28,19 +28,21 @@ threads = ["dep:rayon", "faer/rayon"]
 hdf5-io = ["dep:hdf5", "dep:hdf5-sys", "dep:ndarray"]
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
-thiserror = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-kira-scio = { version = "0.3", default-features = false }
+clap = { version = "4.6.10", features = ["derive"] }
+thiserror = "2.0.21"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+kira-scio = { version = "0.3.0", default-features = false }
 flate2 = "1.1.11"
-rayon = { version = "1", optional = true }
-rand = "0.8"
-rand_distr = "0.4"
-hdf5 = { version = "0.8", optional = true }
-hdf5-sys = { version = "0.8", features = ["static", "zlib"], optional = true }
+rayon = { version = "1.12.0", optional = true }
+rand = "0.10.5"
+# Saved HNSW v1 indexes reconstruct their layer counts from the Rand 0.8 sampler.
+rand-hnsw-v1 = { package = "rand", version = "0.8.8" }
+rand_distr = "0.6.0"
+hdf5 = { version = "0.8.1", optional = true }
+hdf5-sys = { version = "0.8.1", features = ["static", "zlib"], optional = true }
 ndarray = { version = "0.15", optional = true }
-faer = { version = "0.22", default-features = false, features = ["std", "linalg"] }
+faer = { version = "0.24.4", default-features = false, features = ["std", "linalg"] }
 csv = "1.4.0"
 statrs = { version = "0.19.1", default-features = false }
 libm = "0.2.16"

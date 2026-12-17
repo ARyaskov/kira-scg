@@ -2,7 +2,7 @@
 
 mod spectral;
 
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 
 use super::{EmbeddingResult, Initialization, budget, initialize, product, squared_distance};
@@ -453,7 +453,7 @@ pub fn fit_graph(
             let negative_interval = edge.interval / config.negative_sample_rate as f64;
             let samples = ((time - edge.next_negative) / negative_interval).max(0.0) as usize;
             for _ in 0..samples {
-                let sampled = rng.gen_range(0..n) * d;
+                let sampled = rng.random_range(0..n) * d;
                 if sampled == head {
                     continue;
                 }

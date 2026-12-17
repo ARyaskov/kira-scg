@@ -1,4 +1,4 @@
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use crate::{Error, Result, embedding::umap::curve_parameters};
 
@@ -140,12 +140,12 @@ fn optimize(
     for epoch in 0..config.epochs {
         let rate = 0.25 * (1.0 - epoch as f64 / config.epochs as f64);
         for (neighbor, probability) in near.iter().zip(&probabilities) {
-            if rng.r#gen::<f64>() >= *probability {
+            if rng.random::<f64>() >= *probability {
                 continue;
             }
             move_toward(&mut point, coordinates[neighbor.0], a, b, rate, true);
             for _ in 0..5 {
-                let rank = rng.gen_range(0..coordinates.len());
+                let rank = rng.random_range(0..coordinates.len());
                 let index = by_rank.get(rank).copied().unwrap_or(rank);
                 if index != neighbor.0 {
                     move_toward(&mut point, coordinates[index], a, b, rate, false);

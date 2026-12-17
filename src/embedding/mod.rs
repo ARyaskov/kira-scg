@@ -3,7 +3,7 @@
 pub mod tsne;
 pub mod umap;
 
-use rand::{Rng, rngs::StdRng};
+use rand::{RngExt, rngs::StdRng};
 use serde::Serialize;
 
 use crate::{Error, Result};
@@ -84,7 +84,7 @@ fn initialize(
 ) -> Result<Vec<f64>> {
     let size = product(n, dimensions)?;
     match initialization {
-        Initialization::Random => Ok((0..size).map(|_| rng.gen_range(-scale..scale)).collect()),
+        Initialization::Random => Ok((0..size).map(|_| rng.random_range(-scale..scale)).collect()),
         Initialization::Coordinates(values)
             if values.len() == size && values.iter().all(|value| value.is_finite()) =>
         {

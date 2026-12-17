@@ -1,5 +1,5 @@
 use kira_scg::neighbors::{Metric, NeighborConfig, NeighborMethod, search};
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 #[test]
 fn exact_selection_distances_duplicates_zero_norm_and_self_policy() {
@@ -82,7 +82,7 @@ fn seeded_hnsw_has_high_recall_against_exact_on_clustered_points() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(71);
     let (n, dim) = (700, 12);
     let points: Vec<f32> = (0..n * dim)
-        .map(|i| ((i / dim) % 7) as f32 * 1.6 + rng.gen_range(-1.0..1.0))
+        .map(|i| ((i / dim) % 7) as f32 * 1.6 + rng.random_range(-1.0..1.0))
         .collect();
     let mut cfg = NeighborConfig {
         k: 12,

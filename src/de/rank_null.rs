@@ -1,4 +1,4 @@
-use rand::{Rng, SeedableRng, rngs::StdRng, seq::index};
+use rand::{RngExt, SeedableRng, rngs::StdRng, seq::index};
 use serde::Serialize;
 
 use super::Alternative;
@@ -285,7 +285,7 @@ fn permutation(
                 if index != modal_index {
                     let delta = block.centered - modal.centered;
                     for _ in 0..block.count {
-                        if rng.gen_range(0..population) < remaining {
+                        if rng.random_range(0..population) < remaining {
                             sample += delta;
                             remaining -= 1;
                         }

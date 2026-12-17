@@ -5,7 +5,7 @@ use kira_scg::{
     pca::LinearOperator,
     scale::{ScaledExpression, ScalingConfig},
 };
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde_json::json;
 use std::{path::Path, time::Instant};
 
@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-    let draws: Vec<_> = (0..n).map(|_| rng.gen_range(0..columns.len())).collect();
+    let draws: Vec<_> = (0..n).map(|_| rng.random_range(0..columns.len())).collect();
     let nnz = draws
         .iter()
         .try_fold(0usize, |s, &i| s.checked_add(columns[i].len()))
