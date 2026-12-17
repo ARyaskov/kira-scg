@@ -13,7 +13,7 @@ from scipy import io, sparse
 
 
 def main(binary):
-    assert version("scanpy") == "1.11.5"
+    assert version("scanpy") == "1.12.6"
     with TemporaryDirectory() as directory:
         root = Path(directory)
         source = root / "mex"

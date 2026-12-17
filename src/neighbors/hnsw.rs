@@ -62,7 +62,9 @@ fn v1_level_sequence_matches_rand_0_8_5() {
     let levels: [usize; 24] = std::array::from_fn(|_| level(&mut rng, 7));
     assert_eq!(
         levels,
-        [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2],
+        [
+            0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2
+        ],
     );
 }
 

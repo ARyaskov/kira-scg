@@ -224,7 +224,7 @@ separately verify exact integer counts after export.
 
 ## Scientific reference checks
 
-The CI reference job pins AnnData 0.12.10 and Scanpy 1.11.5 to the project's
+The CI reference job pins AnnData 0.13.5 and Scanpy 1.12.6 to the project's
 existing interoperability versions, with NumPy 2.5.5 and SciPy 1.18.1.
 The R reference job pins Seurat 6.0.1 and Presto 1.1.0. These packages are
 test dependencies. To run the Python checks from the repository root:

@@ -484,9 +484,13 @@ fn dataframe(group: &Group) -> Result<(Vec<String>, CellMetadata)> {
             "H5AD dataframe index must name a direct column",
         ));
     }
-    let index = vector(group, &index_name)?;
-    require_encoding(&index, "string-array", "0.2.0")?;
-    let ids = super::hdf5_strings::read_strings(&index)?;
+    let ids = if group.loc_type_by_name(&index_name).map_err(hdf_error)? == LocationType::Group {
+        non_null_labels(&group.group(&index_name).map_err(hdf_error)?)?
+    } else {
+        let index = vector(group, &index_name)?;
+        require_encoding(&index, "string-array", "0.2.0")?;
+        super::hdf5_strings::read_strings(&index)?
+    };
     let mut seen = HashSet::new();
     if ids.iter().any(|id| id.is_empty() || !seen.insert(id)) {
         return Err(Error::invalid(format!(
@@ -573,20 +577,58 @@ fn read_array_column(data: &H5Dataset) -> Result<Column> {
     }
 }
 
+fn read_nullable_strings(group: &Group) -> Result<Vec<Option<String>>> {
+    require_encoding(group, "nullable-string-array", "0.1.0")?;
+    let mask = vector(group, "mask")?;
+    require_encoding(&mask, "array", "0.2.0")?;
+    if descriptor(&mask)? != TypeDescriptor::Boolean {
+        return Err(Error::invalid("H5AD nullable string mask must be boolean"));
+    }
+    let values = vector(group, "values")?;
+    require_encoding(&values, "string-array", "0.2.0")?;
+    if mask.size() != values.size() {
+        return Err(Error::invalid(
+            "H5AD nullable column values and mask differ in length",
+        ));
+    }
+    Ok(super::hdf5_strings::read_strings(&values)?
+        .into_iter()
+        .zip(mask.read_raw::<bool>().map_err(hdf_error)?)
+        .map(|(value, missing)| (!missing).then_some(value))
+        .collect())
+}
+
+fn non_null_labels(group: &Group) -> Result<Vec<String>> {
+    read_nullable_strings(group)?
+        .into_iter()
+        .map(|value| {
+            value.ok_or_else(|| {
+                Error::invalid(format!("H5AD {} contains a missing label", group.name()))
+            })
+        })
+        .collect()
+}
+
 fn read_encoded_column(group: &Group) -> Result<Column> {
     let kind = string_attr(group, "encoding-type")?;
     match kind.as_str() {
         "categorical" => {
             require_encoding(group, &kind, "0.2.0")?;
-            let categories = vector(group, "categories")?;
-            let categories = match descriptor(&categories)? {
-                TypeDescriptor::Integer(_) => numeric_labels::<i64>(&categories)?,
-                TypeDescriptor::Unsigned(_) => numeric_labels::<u64>(&categories)?,
-                TypeDescriptor::Float(_) => numeric_labels::<f64>(&categories)?,
-                TypeDescriptor::Boolean => numeric_labels::<bool>(&categories)?,
-                _ => {
-                    require_encoding(&categories, "string-array", "0.2.0")?;
-                    super::hdf5_strings::read_strings(&categories)?
+            let categories = if group.loc_type_by_name("categories").map_err(hdf_error)?
+                == LocationType::Group
+            {
+                non_null_labels(&group.group("categories").map_err(hdf_error)?)?
+            } else {
+                let categories = vector(group, "categories")?;
+                match descriptor(&categories)? {
+                    TypeDescriptor::Integer(_) => numeric_labels::<i64>(&categories)?,
+                    TypeDescriptor::Unsigned(_) => numeric_labels::<u64>(&categories)?,
+                    TypeDescriptor::Float(_) => numeric_labels::<f64>(&categories)?,
+                    TypeDescriptor::Boolean => numeric_labels::<bool>(&categories)?,
+                    _ => {
+                        require_encoding(&categories, "string-array", "0.2.0")?;
+                        super::hdf5_strings::read_strings(&categories)?
+                    }
                 }
             };
             let codes = vector(group, "codes")?;
@@ -614,7 +656,10 @@ fn read_encoded_column(group: &Group) -> Result<Column> {
                 categories, codes, ordered,
             )?))
         }
-        "nullable-integer" | "nullable-boolean" | "nullable-string-array" => {
+        "nullable-string-array" => Ok(Column::Categorical(Categorical::from_values(
+            &read_nullable_strings(group)?,
+        )?)),
+        "nullable-integer" | "nullable-boolean" => {
             require_encoding(group, &kind, "0.1.0")?;
             let mask = vector(group, "mask")?
                 .read_raw::<bool>()
@@ -625,27 +670,11 @@ fn read_encoded_column(group: &Group) -> Result<Column> {
                     "H5AD nullable column values and mask differ in length",
                 ));
             }
-            match kind.as_str() {
-                "nullable-string-array" => {
-                    let values = super::hdf5_strings::read_strings(&values)?
-                        .into_iter()
-                        .zip(mask)
-                        .map(|(value, missing)| (!missing).then_some(value))
-                        .collect::<Vec<_>>();
-                    Ok(Column::Categorical(Categorical::from_values(&values)?))
-                }
-                _ => match (kind.as_str(), read_array_column(&values)?) {
-                    ("nullable-integer", Column::Integer(v)) => {
-                        Ok(Column::NullableInteger(v, mask))
-                    }
-                    ("nullable-integer", Column::Unsigned(v)) => {
-                        Ok(Column::NullableUnsigned(v, mask))
-                    }
-                    ("nullable-boolean", Column::Boolean(v)) => {
-                        Ok(Column::NullableBoolean(v, mask))
-                    }
-                    _ => Err(Error::invalid("unexpected nullable annotation data type")),
-                },
+            match (kind.as_str(), read_array_column(&values)?) {
+                ("nullable-integer", Column::Integer(v)) => Ok(Column::NullableInteger(v, mask)),
+                ("nullable-integer", Column::Unsigned(v)) => Ok(Column::NullableUnsigned(v, mask)),
+                ("nullable-boolean", Column::Boolean(v)) => Ok(Column::NullableBoolean(v, mask)),
+                _ => Err(Error::invalid("unexpected nullable annotation data type")),
             }
         }
         _ => Err(Error::invalid(format!(

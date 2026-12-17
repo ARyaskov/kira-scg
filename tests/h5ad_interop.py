@@ -169,9 +169,9 @@ def test_independent_input(binary):
                 "score": [1.5, np.nan, 2.5],
                 "sample_id": pd.Categorical(["s1", "s1", "s2"]),
             },
-            index=["c1", "c2", "c3"],
+            index=pd.Index(["c1", "c2", "c3"], dtype="string"),
         )
-        genes = pd.DataFrame({"gene_name": ["Gene 1", "Gene 2"]}, index=["g1", "g2"])
+        genes = pd.DataFrame({"gene_name": ["Gene 1", "Gene 2"]}, index=pd.Index(["g1", "g2"], dtype="string"))
         data = anndata.AnnData(
             sparse.csc_matrix(np.array([[0, 1.0], [2.0, 0], [1.5, 0]])),
             obs=cells,
@@ -190,7 +190,15 @@ def test_independent_input(binary):
             obs=pd.DataFrame(index=cells.index),
             var=pd.DataFrame(index=["g2", "g1", "raw_only"]),
         )
-        data.write_h5ad(fixture)
+        with anndata.settings.override(allow_write_nullable_strings=True):
+            data.write_h5ad(fixture)
+            with h5py.File(fixture, "r+") as file:
+                assert file["obs/_index"].attrs["encoding-type"] == "nullable-string-array"
+                assert file["var/_index"].attrs["encoding-type"] == "nullable-string-array"
+                cluster = file["obs/cluster"]
+                del cluster["categories"]
+                anndata.io.write_elem(cluster, "categories", pd.array(["B", "A"], dtype="string"))
+                assert cluster["categories"].attrs["encoding-type"] == "nullable-string-array"
 
         for layer, features, nnz, scale, integer in (
             ("X", 2, 3, "unknown", False),
@@ -268,6 +276,8 @@ def test_independent_input(binary):
 
         for issue, expected_message in (
             ("duplicate-index", b"identifiers must be non-empty and unique"),
+            ("missing-index-label", b"contains a missing label"),
+            ("missing-category-label", b"contains a missing label"),
             ("invalid-categories", b"invalid categorical dictionary or code"),
             ("short-numeric-column", b"incorrect length"),
             ("negative-expression", b"non-negative"),
@@ -279,7 +289,11 @@ def test_independent_input(binary):
             shutil.copyfile(fixture, malformed)
             with h5py.File(malformed, "r+") as file:
                 if issue == "duplicate-index":
-                    file["var/_index"][1] = "g1"
+                    file["var/_index/values"][1] = "g1"
+                if issue == "missing-index-label":
+                    file["var/_index/mask"][1] = True
+                if issue == "missing-category-label":
+                    file["obs/cluster/categories/mask"][1] = True
                 if issue == "invalid-categories":
                     file["obs/cluster/codes"][0] = 8
                 if issue == "short-numeric-column":
